@@ -4895,9 +4895,10 @@ class TestRoute53Provider(TestCase):
     def test_client_max_attempts(self):
         provider = Route53Provider('test', 'abc', '123', client_max_attempts=42)
         # NOTE: this will break if boto ever changes the impl details...
+        # Only check the attempts, the default retry mode varies across
+        # botocore versions.
         self.assertEqual(
-            {'mode': 'legacy', 'total_max_attempts': 43},
-            provider._conn._client_config.retries,
+            43, provider._conn._client_config.retries['total_max_attempts']
         )
 
     def test_data_for_dynamic(self):
