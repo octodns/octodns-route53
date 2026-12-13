@@ -6248,6 +6248,7 @@ class TestRoute53ProviderDnssec(TestCase):
         self.assertIn(
             'dnssec_kms_key_arn is not configured', str(ctx.exception)
         )
+        self.assertEqual({}, provider._dnssec_prefetched)
 
         # no KSKs at all
         self._get_dnssec(stubber, 'NOT_SIGNING')
@@ -6302,7 +6303,8 @@ class TestRoute53ProviderDnssec(TestCase):
                 provider._process_desired_zone(zone)
         self.assertIn('octodns', str(ctx.exception))
         self.assertIn('DELETING', str(ctx.exception))
-        provider._dnssec_prefetched.clear()
+        # a failed check leaves nothing behind for a later _dnssec_state
+        self.assertEqual({}, provider._dnssec_prefetched)
 
         # unless there's an active one
         self._get_dnssec(

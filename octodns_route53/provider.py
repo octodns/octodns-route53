@@ -1595,6 +1595,10 @@ class Route53Provider(_AuthMixin, BaseProvider):
                 return
             ksks = resp.get('KeySigningKeys', [])
         action, ksk = self._dnssec_ksk_choice(ksks)
+        if action in ('deleting', 'create') and zone_id is not None:
+            # the plan stops here, don't leave a response behind for a later
+            # _dnssec_state
+            del self._dnssec_prefetched[zone_id]
         if action == 'deleting':
             raise self._dnssec_deleting_exception(desired, ksk)
         if action == 'create':
