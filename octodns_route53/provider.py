@@ -925,8 +925,11 @@ class Route53Provider(_AuthMixin, BaseProvider):
         )
 
         self._r53_zones = None
-        # zone id -> GetDNSSEC response, see _check_dnssec_ksk
-        self._dnssec_prefetched = {}
+        # names of the zones we know are private, see _is_private_zone
+        self._private_zone_names = set()
+        # zone name -> the GetDNSSEC response behind the last _dnssec_state,
+        # see _dnssec_operations
+        self._dnssec_last_state = {}
         self._r53_rrsets = {}
         self._health_checks = None
         self._vpc_zone_ids = None  # Cache of zone IDs associated with vpc_id
@@ -958,6 +961,8 @@ class Route53Provider(_AuthMixin, BaseProvider):
                             f'Multiple zones named "{z["Name"]}" were found.'
                         )
                     id = z['Id']
+                    if private_zone:
+                        self._private_zone_names.add(name)
                     self.log.debug('get_zones_by_name:   id=%s', id)
         return id
 
@@ -1054,6 +1059,8 @@ class Route53Provider(_AuthMixin, BaseProvider):
                     self.vpc_region,
                 )
                 self._r53_zones = self._get_zones_by_vpc()
+                # VPC zones are always private
+                self._private_zone_names.update(self._r53_zones)
             else:
                 self.log.debug('r53_zones: loading')
                 zones = {}
@@ -1076,6 +1083,8 @@ class Route53Provider(_AuthMixin, BaseProvider):
                                 f'Multiple zones named "{zname}" were found.'
                             )
                         zones[zname] = z['Id']
+                        if private_zone:
+                            self._private_zone_names.add(zname)
                     more = resp['IsTruncated']
                     start['Marker'] = resp.get('NextMarker', None)
                 self._r53_zones = zones
@@ -1551,9 +1560,15 @@ class Route53Provider(_AuthMixin, BaseProvider):
         if (
             dnssec.get('enabled') is True
             and self.SUPPORTS_DNSSEC
-            and not self.dnssec_kms_key_arn
+            and self._is_private_zone(desired.name)
         ):
-            self._check_dnssec_ksk(desired)
+            # private is unset so the provider can't know up front, Route53
+            # can't sign a private zone
+            self.supports_warn_or_except(
+                f'DNSSEC not supported for private zone {desired.decoded_name}',
+                'ignoring dnssec config',
+            )
+            desired.dnssec = {}
 
         return super()._process_desired_zone(desired)
 
@@ -1579,47 +1594,46 @@ class Route53Provider(_AuthMixin, BaseProvider):
             f'deleting or use a different dnssec_ksk_name'
         )
 
-    def _check_dnssec_ksk(self, desired):
+    def _is_private_zone(self, name):
+        # loads the zones when needed, which records the private ones
+        self._get_zone_id(name)
+        return name in self._private_zone_names
+
+    def _dnssec_operations(self, zone, state, enabled):
+        operations = super()._dnssec_operations(zone, state, enabled)
+        # The GetDNSSEC response behind _dnssec_state. Core calls
+        # _dnssec_state right before this when planning and every call
+        # overwrites (or clears, when there was no lookup) the entry, so
+        # what's popped here can't be left over from an earlier plan.
+        resp = self._dnssec_last_state.pop(zone.name, None) or {}
         # Without a KMS key octoDNS can't create a key-signing key, so
         # enabling signing only works when the zone already has a usable one
-        zone_id = self._get_zone_id(desired.name)
-        ksks = []
-        if zone_id is not None:
-            resp = self._dnssec_get(zone_id)
-            # One-shot, only _dnssec_state reads it, and pops it, so planning
-            # looks the zone up once. Never a cache across plans.
-            self._dnssec_prefetched[zone_id] = resp
-            serve_signature = resp.get('Status', {}).get('ServeSignature')
-            if serve_signature not in ('NOT_SIGNING', 'INTERNAL_FAILURE'):
-                # core never plans an enable for these, nothing to check
-                return
-            ksks = resp.get('KeySigningKeys', [])
-        action, ksk = self._dnssec_ksk_choice(ksks)
-        if action in ('deleting', 'create') and zone_id is not None:
-            # the plan stops here, don't leave a response behind for a later
-            # _dnssec_state
-            del self._dnssec_prefetched[zone_id]
-        if action == 'deleting':
-            raise self._dnssec_deleting_exception(desired, ksk)
-        if action == 'create':
-            raise Route53ProviderException(
-                f'{self.id}: DNSSEC is enabled for {desired.decoded_name} '
-                f'but signing needs an active key-signing key and the zone '
-                f'has none and dnssec_kms_key_arn is not configured'
+        if 'enable' in operations and not self.dnssec_kms_key_arn:
+            action, ksk = self._dnssec_ksk_choice(
+                resp.get('KeySigningKeys', [])
             )
+            if action == 'deleting':
+                raise self._dnssec_deleting_exception(zone, ksk)
+            if action == 'create':
+                raise Route53ProviderException(
+                    f'{self.id}: DNSSEC is enabled for {zone.decoded_name} '
+                    f'but signing needs an active key-signing key and the '
+                    f'zone has none and dnssec_kms_key_arn is not configured'
+                )
+        return operations
 
     def _dnssec_get(self, zone_id):
         return self._conn.get_dnssec(HostedZoneId=zone_id)
 
     def _dnssec_state(self, zone):
         zone_id = self._get_zone_id(zone.name)
-        if zone_id is None:
+        if zone_id is None or zone.name in self._private_zone_names:
             # signing a zone that doesn't exist yet happens after _apply
-            # creates it
+            # creates it, and Route53 can't sign a private zone
+            self._dnssec_last_state.pop(zone.name, None)
             return {'signing': False}
-        resp = self._dnssec_prefetched.pop(zone_id, None)
-        if resp is None:
-            resp = self._dnssec_get(zone_id)
+        resp = self._dnssec_get(zone_id)
+        self._dnssec_last_state[zone.name] = resp
         status = resp.get('Status', {})
         serve_signature = status.get('ServeSignature')
         try:
@@ -1666,33 +1680,34 @@ class Route53Provider(_AuthMixin, BaseProvider):
         }
 
     def _dnssec_ksk_state(self, serve_signature, ksk):
-        # The zone's status wins when it says nothing is being served or the
-        # zone is going away. Then the key's own INACTIVE and DELETING hold
-        # whatever the zone status is. Only ACTIVE depends on the zone, it's
-        # in use while the zone is signing, anything else, including a key
-        # that needs attention, has no state we can name.
-        if serve_signature == 'NOT_SIGNING':
-            return 'unpublished'
+        # Only called for a zone that's SIGNING, ACTION_NEEDED or DELETING,
+        # see _dnssec_keys. A DELETING zone's keys are all on their way out.
         if serve_signature == 'DELETING':
             return 'retired'
         status = ksk.get('Status')
-        if status == 'INACTIVE':
-            return 'unpublished'
-        if status == 'DELETING':
-            return 'retired'
-        if status == 'ACTIVE' and serve_signature in (
-            'SIGNING',
-            'ACTION_NEEDED',
-        ):
+        if status == 'ACTIVE':
             return 'active'
-        return None
+        if status in ('ACTION_NEEDED', 'INTERNAL_FAILURE'):
+            # Route53 keeps such a key in the DNSKEY set and we can't tell
+            # whether it's being used, omitting the state is allowed when
+            # every reported key is in the DNSKEY set
+            return None
+        # INACTIVE, DELETING or anything else. The API only says a key is
+        # inactive, it can't tell a pre-published key from a leftover one, so
+        # it's retired
+        return 'retired'
 
     def _dnssec_keys(self, zone):
         zone_id = self._get_zone_id(zone.name)
-        if zone_id is None:
+        if zone_id is None or zone.name in self._private_zone_names:
             return []
         resp = self._dnssec_get(zone_id)
         serve_signature = resp.get('Status', {}).get('ServeSignature')
+        if serve_signature not in ('SIGNING', 'ACTION_NEEDED', 'DELETING'):
+            # NOT_SIGNING has no keys. For INTERNAL_FAILURE and a status we
+            # don't recognize we can't tell what's being served, so report
+            # none rather than guess
+            return []
         keys = []
         # Route53 manages the ZSK and doesn't expose it
         for ksk in resp.get('KeySigningKeys', []):
@@ -2499,6 +2514,8 @@ class Route53Provider(_AuthMixin, BaseProvider):
     def _dnssec_enable(self, zone, zone_id):
         ksks = self._dnssec_get(zone_id).get('KeySigningKeys', [])
         action, ksk = self._dnssec_ksk_choice(ksks)
+        # we just created or activated the key
+        prepared = action in ('activate', 'create')
         if action == 'deleting':
             raise self._dnssec_deleting_exception(zone, ksk)
         elif action == 'activate':
@@ -2529,7 +2546,26 @@ class Route53Provider(_AuthMixin, BaseProvider):
                 Name=self.dnssec_ksk_name,
                 Status='ACTIVE',
             )
-        self._conn.enable_hosted_zone_dnssec(HostedZoneId=zone_id)
+        try:
+            self._conn.enable_hosted_zone_dnssec(HostedZoneId=zone_id)
+        except ClientError as e:
+            code = e.response.get('Error', {}).get('Code')
+            if prepared and code in (
+                'KeySigningKeyWithActiveStatusNotFound',
+                'ConcurrentModification',
+            ):
+                # the key we just made active isn't usable yet, the next
+                # sync enables signing with it
+                self.log.warning(
+                    '_dnssec_enable: the key-signing key %s for %s is not '
+                    'ready yet (%s), signing was not enabled, the next sync '
+                    'enables it using that key',
+                    self.dnssec_ksk_name,
+                    zone.decoded_name,
+                    code,
+                )
+                return
+            raise
         self.log.info(
             '_dnssec_enable: enabled DNSSEC for %s', zone.decoded_name
         )
