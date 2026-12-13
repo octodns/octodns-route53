@@ -6168,6 +6168,12 @@ class TestRoute53ProviderDnssec(TestCase):
             ('ACTION_NEEDED', 'ACTION_NEEDED', None),
             ('INTERNAL_FAILURE', 'ACTIVE', None),
             ('SOMETHING_NEW', 'ACTIVE', None),
+            ('INTERNAL_FAILURE', 'INACTIVE', 'unpublished'),
+            ('INTERNAL_FAILURE', 'DELETING', 'retired'),
+            ('SOMETHING_NEW', 'INACTIVE', 'unpublished'),
+            ('SOMETHING_NEW', 'DELETING', 'retired'),
+            ('INTERNAL_FAILURE', 'ACTION_NEEDED', None),
+            ('INTERNAL_FAILURE', 'INTERNAL_FAILURE', None),
         ):
             expected = dict(entry)
             if state is not None:
@@ -6255,6 +6261,141 @@ class TestRoute53ProviderDnssec(TestCase):
                 provider._process_desired_zone(zone)
         stubber.assert_no_pending_responses()
 
+    def test_process_desired_zone_check_scope(self):
+        provider, stubber = self._provider()
+        zone = self._zone(enabled=True)
+
+        # a signed zone with only another, unhealthy, KSK plans cleanly, and
+        # so do the other statuses that never get an enable planned
+        for serve in ('SIGNING', 'ACTION_NEEDED', 'DELETING', 'NEW_THING'):
+            self._get_dnssec(
+                stubber, serve, [self._ksk('other', 'ACTION_NEEDED')]
+            )
+            with patch.object(provider, '_get_zone_id', return_value='z42'):
+                provider._process_desired_zone(zone)
+            provider._dnssec_prefetched.clear()
+
+        # INTERNAL_FAILURE can get an enable planned, so it's checked
+        self._get_dnssec(
+            stubber, 'INTERNAL_FAILURE', [self._ksk('other', 'ACTION_NEEDED')]
+        )
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            with self.assertRaises(Route53ProviderException):
+                provider._process_desired_zone(zone)
+        stubber.assert_no_pending_responses()
+
+    def test_process_desired_zone_check_named_ksk(self):
+        provider, stubber = self._provider()
+        zone = self._zone(enabled=True)
+
+        # named, in any status but DELETING, can be activated
+        for status in ('ACTION_NEEDED', 'INTERNAL_FAILURE', 'INACTIVE'):
+            self._get_dnssec(stubber, 'NOT_SIGNING', [self._ksk(status=status)])
+            with patch.object(provider, '_get_zone_id', return_value='z42'):
+                provider._process_desired_zone(zone)
+            provider._dnssec_prefetched.clear()
+
+        # deleting can't, and the error says so
+        self._get_dnssec(stubber, 'NOT_SIGNING', [self._ksk(status='DELETING')])
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            with self.assertRaises(Route53ProviderException) as ctx:
+                provider._process_desired_zone(zone)
+        self.assertIn('octodns', str(ctx.exception))
+        self.assertIn('DELETING', str(ctx.exception))
+        provider._dnssec_prefetched.clear()
+
+        # unless there's an active one
+        self._get_dnssec(
+            stubber,
+            'NOT_SIGNING',
+            [self._ksk(status='DELETING'), self._ksk('other')],
+        )
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            provider._process_desired_zone(zone)
+        stubber.assert_no_pending_responses()
+
+    def test_process_desired_zone_check_single_lookup(self):
+        provider, stubber = self._provider()
+        zone = self._zone(enabled=True)
+        self._get_dnssec(stubber, 'NOT_SIGNING', [self._ksk()])
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            provider._process_desired_zone(zone)
+            state = provider._dnssec_state(zone)
+            self.assertFalse(state['signing'])
+        stubber.assert_no_pending_responses()
+        self.assertEqual({}, provider._dnssec_prefetched)
+
+        # the stash is used once, the next state does a live lookup
+        self._get_dnssec(stubber, 'SIGNING')
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            self.assertTrue(provider._dnssec_state(zone)['signing'])
+        stubber.assert_no_pending_responses()
+
+    def test_dnssec_state_warnings(self):
+        provider, stubber = self._provider()
+        zone = self._zone()
+        self._get_dnssec(
+            stubber,
+            'ACTION_NEEDED',
+            [
+                self._ksk('bad', 'ACTION_NEEDED', StatusMessage='kms denied'),
+                self._ksk('worse', 'INTERNAL_FAILURE'),
+                self._ksk('fine'),
+            ],
+            message='check the key',
+        )
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            with self.assertLogs('Route53Provider[test]', 'WARNING') as logs:
+                provider._dnssec_state(zone)
+        out = '\n'.join(logs.output)
+        self.assertIn('ACTION_NEEDED: check the key', out)
+        self.assertIn('KMS key', out)
+        self.assertIn('bad status is ACTION_NEEDED: kms denied', out)
+        self.assertIn('worse status is INTERNAL_FAILURE', out)
+        self.assertNotIn('fine', out)
+        self.assertEqual(3, len(logs.output))
+
+        # INTERNAL_FAILURE without a message
+        self._get_dnssec(stubber, 'INTERNAL_FAILURE')
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            with self.assertLogs('Route53Provider[test]', 'WARNING') as logs:
+                provider._dnssec_state(zone)
+        self.assertEqual(1, len(logs.output))
+        self.assertIn('INTERNAL_FAILURE,', logs.output[0])
+
+        # healthy is quiet
+        self._get_dnssec(stubber, 'SIGNING', [self._ksk()])
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            with self.assertNoLogs('Route53Provider[test]', 'WARNING'):
+                provider._dnssec_state(zone)
+
+    def test_dnssec_enable_deleting_named_ksk(self):
+        provider, stubber = self._provider(dnssec_kms_key_arn=self.ARN)
+        self._get_dnssec(stubber, 'NOT_SIGNING', [self._ksk(status='DELETING')])
+        with self.assertRaises(Route53ProviderException) as ctx:
+            self._apply(provider, self._plan(self._zone(), ['enable']))
+        self.assertIn('DELETING', str(ctx.exception))
+        stubber.assert_no_pending_responses()
+
+    def test_dnssec_enable_activates_action_needed_ksk(self):
+        provider, stubber = self._provider()
+        provider._dnssec_log_ds = Mock()
+        self._get_dnssec(
+            stubber, 'NOT_SIGNING', [self._ksk(status='ACTION_NEEDED')]
+        )
+        stubber.add_response(
+            'activate_key_signing_key',
+            {'ChangeInfo': self._change_info()},
+            {'HostedZoneId': 'z42', 'Name': 'octodns'},
+        )
+        stubber.add_response(
+            'enable_hosted_zone_dnssec',
+            {'ChangeInfo': self._change_info()},
+            {'HostedZoneId': 'z42'},
+        )
+        self._apply(provider, self._plan(self._zone(), ['enable']))
+        stubber.assert_no_pending_responses()
+
     def test_process_desired_zone_no_check(self):
         # nothing is looked up, a stubber with no responses would fail
         provider, stubber = self._provider()
@@ -6279,6 +6420,7 @@ class TestRoute53ProviderDnssec(TestCase):
         # unsupported, e.g. private, is left to core
         provider, stubber = self._provider(private=True)
         with patch.object(provider, '_get_zone_id') as get_zone_id:
+            # TODO(dnssec): remove the branch once octodns core with DNSSEC support is released
             if octodns_supports_dnssec:
                 with self.assertRaises(SupportsException):
                     provider._process_desired_zone(self._zone(enabled=True))
