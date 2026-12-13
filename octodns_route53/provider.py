@@ -10,6 +10,7 @@ from hashlib import sha256
 from ipaddress import AddressValueError, ip_address
 from uuid import uuid4
 
+from botocore.exceptions import ClientError
 from pycountry_convert import country_alpha2_to_continent_code
 
 from octodns.equality import EqualityTupleMixin
@@ -762,6 +763,18 @@ class Route53Provider(_AuthMixin, BaseProvider):
     This will result in boto3 deciding authentication dynamically.
 
     In general the account used will need full permissions on Route53.
+
+    DNSSEC signing, driven by a zone's dnssec config, takes two options:
+
+        # ARN of the customer managed KMS key, asymmetric ECC_NIST_P256 with
+        # SIGN_VERIFY usage in us-east-1, used when octoDNS has to create a
+        # key-signing key. octoDNS never creates KMS keys. Not needed if the
+        # zone already has an active key-signing key.
+        dnssec_kms_key_arn:
+        # Name of the key-signing key octoDNS creates or reactivates, 3-128
+        # letters, digits and underscores
+        # dnssec_ksk_name default octodns
+        dnssec_ksk_name: octodns
     '''
 
     SUPPORTS_GEO = True
@@ -769,6 +782,7 @@ class Route53Provider(_AuthMixin, BaseProvider):
     SUPPORTS_DYNAMIC_SUBNETS = True
     SUPPORTS_POOL_VALUE_STATUS = True
     SUPPORTS_ROOT_NS = True
+    SUPPORTS_DNSSEC = True
     SUPPORTS = set(
         (
             'A',
@@ -791,6 +805,35 @@ class Route53Provider(_AuthMixin, BaseProvider):
     # health check config.
     HEALTH_CHECK_VERSION = '0001'
 
+    # Operation names from core's BaseProvider.DNSSEC_OP_*, spelled out so
+    # this module doesn't need a core release that defines them. withdraw_ds
+    # isn't something Route53 can do, SUPPORTS_DNSSEC_DS_WITHDRAWAL is False.
+    _DNSSEC_OPERATIONS = {
+        'enable': '_dnssec_enable',
+        'stop_signing': '_dnssec_stop_signing',
+    }
+
+    # Route53's ServeSignature values mapped to (signing, in_progress).
+    # INTERNAL_FAILURE leaves the zone's signing state unknown, core plans the
+    # configured operation again.
+    _DNSSEC_SERVE_SIGNATURES = {
+        'SIGNING': (True, False),
+        'NOT_SIGNING': (False, False),
+        'DELETING': (True, True),
+        'ACTION_NEEDED': (True, False),
+        'INTERNAL_FAILURE': (None, False),
+    }
+
+    # Key-signing key Status values mapped to core's key states, used while
+    # the zone is SIGNING or ACTION_NEEDED. See _dnssec_ksk_state.
+    _DNSSEC_KSK_STATES = {
+        'ACTIVE': 'active',
+        'INACTIVE': 'unpublished',
+        'DELETING': 'retired',
+    }
+
+    _DNSSEC_KSK_NAME_RE = re.compile(r'^[A-Za-z0-9_]{3,128}$')
+
     def __init__(
         self,
         id,
@@ -807,6 +850,8 @@ class Route53Provider(_AuthMixin, BaseProvider):
         vpc_id=None,
         vpc_region=None,
         vpc_multi_action='error',
+        dnssec_kms_key_arn=None,
+        dnssec_ksk_name='octodns',
         *args,
         **kwargs,
     ):
@@ -838,6 +883,16 @@ class Route53Provider(_AuthMixin, BaseProvider):
                 '(delegation sets only apply to public zones)'
             )
 
+        # Validate dnssec_ksk_name
+        if not (
+            isinstance(dnssec_ksk_name, str)
+            and self._DNSSEC_KSK_NAME_RE.match(dnssec_ksk_name)
+        ):
+            raise Route53ProviderException(
+                'dnssec_ksk_name must be 3-128 letters, digits and '
+                'underscores'
+            )
+
         self.max_changes = max_changes
         self.delegation_set_id = delegation_set_id
         self.get_zones_by_name = get_zones_by_name
@@ -845,6 +900,12 @@ class Route53Provider(_AuthMixin, BaseProvider):
         self.vpc_id = vpc_id
         self.vpc_region = vpc_region
         self.vpc_multi_action = vpc_multi_action
+        self.dnssec_kms_key_arn = dnssec_kms_key_arn
+        self.dnssec_ksk_name = dnssec_ksk_name
+        if self.private is True:
+            # Route53 can't sign private hosted zones, with this core's
+            # supports handling deals with a zone that has dnssec enabled
+            self.SUPPORTS_DNSSEC = False
 
         self.log = logging.getLogger(f'Route53Provider[{id}]')
         self.log.info(
@@ -1492,7 +1553,102 @@ class Route53Provider(_AuthMixin, BaseProvider):
                     record.dynamic.rules = rules
                     desired.add_record(record, replace=True)
 
+        # released core's Zone has no dnssec
+        dnssec = getattr(desired, 'dnssec', None) or {}
+        if (
+            dnssec.get('enabled') is True
+            and self.SUPPORTS_DNSSEC
+            and not self.dnssec_kms_key_arn
+        ):
+            self._check_dnssec_ksk(desired)
+
         return super()._process_desired_zone(desired)
+
+    def _check_dnssec_ksk(self, desired):
+        # Without a KMS key octoDNS can't create a key-signing key, so
+        # enabling signing only works when the zone already has a usable one
+        zone_id = self._get_zone_id(desired.name)
+        if zone_id is not None:
+            for ksk in self._dnssec_get(zone_id).get('KeySigningKeys', []):
+                if (
+                    ksk.get('Status') == 'ACTIVE'
+                    or ksk.get('Name') == self.dnssec_ksk_name
+                ):
+                    return
+        raise Route53ProviderException(
+            f'{self.id}: DNSSEC is enabled for {desired.decoded_name} but '
+            f'signing needs an active key-signing key and the zone has none '
+            f'and dnssec_kms_key_arn is not configured'
+        )
+
+    def _dnssec_get(self, zone_id):
+        return self._conn.get_dnssec(HostedZoneId=zone_id)
+
+    def _dnssec_state(self, zone):
+        zone_id = self._get_zone_id(zone.name)
+        if zone_id is None:
+            # signing a zone that doesn't exist yet happens after _apply
+            # creates it
+            return {'signing': False}
+        status = self._dnssec_get(zone_id).get('Status', {})
+        serve_signature = status.get('ServeSignature')
+        try:
+            signing, in_progress = self._DNSSEC_SERVE_SIGNATURES[
+                serve_signature
+            ]
+        except KeyError:
+            # Treat a status we don't know as still running so nothing is
+            # planned on top of it
+            self.log.warning(
+                '_dnssec_state: %s has unrecognized DNSSEC status %s, '
+                'treating it as in progress',
+                zone.decoded_name,
+                serve_signature,
+            )
+            signing, in_progress = None, True
+        provider_state = serve_signature
+        message = status.get('StatusMessage')
+        if message:
+            provider_state = f'{provider_state}: {message}'
+        return {
+            'signing': signing,
+            'in_progress': in_progress,
+            'provider_state': provider_state,
+        }
+
+    def _dnssec_ksk_state(self, serve_signature, ksk):
+        # The zone's status wins when it says nothing is being served or the
+        # zone is going away. Otherwise the key's own status decides, and a
+        # key that needs attention has no state we can name.
+        if serve_signature == 'NOT_SIGNING':
+            return 'unpublished'
+        if serve_signature == 'DELETING':
+            return 'retired'
+        if serve_signature in ('SIGNING', 'ACTION_NEEDED'):
+            return self._DNSSEC_KSK_STATES.get(ksk.get('Status'))
+        return None
+
+    def _dnssec_keys(self, zone):
+        zone_id = self._get_zone_id(zone.name)
+        if zone_id is None:
+            return []
+        resp = self._dnssec_get(zone_id)
+        serve_signature = resp.get('Status', {}).get('ServeSignature')
+        keys = []
+        # Route53 manages the ZSK and doesn't expose it
+        for ksk in resp.get('KeySigningKeys', []):
+            dnskey = ksk.get('DNSKEYRecord')
+            if not dnskey:
+                # still being generated
+                continue
+            key = {'dnskey': dnskey, 'role': 'ksk'}
+            if ksk.get('DSRecord'):
+                key['ds'] = [ksk['DSRecord']]
+            state = self._dnssec_ksk_state(serve_signature, ksk)
+            if state is not None:
+                key['state'] = state
+            keys.append(key)
+        return keys
 
     def list_zones(self):
         self.log.debug('list_zones:')
@@ -2265,7 +2421,85 @@ class Route53Provider(_AuthMixin, BaseProvider):
             len(batch),
             batch_rs_count,
         )
-        self._really_apply(batch, zone_id)
+        if batch:
+            self._really_apply(batch, zone_id)
+
+        # Plan.meta only exists in octoDNS 1.11 and later
+        dnssec = (getattr(plan, 'meta', None) or {}).get('dnssec')
+        if dnssec:
+            for operation in dnssec['operations']:
+                try:
+                    fn = getattr(self, self._DNSSEC_OPERATIONS[operation])
+                except KeyError:
+                    raise Route53ProviderException(
+                        f'{desired.decoded_name}: unsupported DNSSEC '
+                        f'operation {operation}'
+                    )
+                fn(desired, zone_id)
+
+    def _dnssec_enable(self, zone, zone_id):
+        ksks = self._dnssec_get(zone_id).get('KeySigningKeys', [])
+        if not any(k.get('Status') == 'ACTIVE' for k in ksks):
+            if any(k.get('Name') == self.dnssec_ksk_name for k in ksks):
+                self.log.info(
+                    '_dnssec_enable: activating key-signing key %s for %s',
+                    self.dnssec_ksk_name,
+                    zone.decoded_name,
+                )
+                self._conn.activate_key_signing_key(
+                    HostedZoneId=zone_id, Name=self.dnssec_ksk_name
+                )
+            elif not self.dnssec_kms_key_arn:
+                raise Route53ProviderException(
+                    f'{self.id}: {zone.decoded_name} has no active '
+                    f'key-signing key and dnssec_kms_key_arn is not '
+                    f'configured to create one'
+                )
+            else:
+                self.log.info(
+                    '_dnssec_enable: creating key-signing key %s for %s',
+                    self.dnssec_ksk_name,
+                    zone.decoded_name,
+                )
+                self._conn.create_key_signing_key(
+                    CallerReference=uuid4().hex,
+                    HostedZoneId=zone_id,
+                    KeyManagementServiceArn=self.dnssec_kms_key_arn,
+                    Name=self.dnssec_ksk_name,
+                    Status='ACTIVE',
+                )
+        self._conn.enable_hosted_zone_dnssec(HostedZoneId=zone_id)
+        self.log.info(
+            '_dnssec_enable: enabled DNSSEC for %s', zone.decoded_name
+        )
+        # core's, best effort
+        self._dnssec_log_ds(zone)
+
+    def _dnssec_stop_signing(self, zone, zone_id):
+        try:
+            self._conn.disable_hosted_zone_dnssec(HostedZoneId=zone_id)
+        except ClientError as e:
+            if e.response.get('Error', {}).get('Code') != (
+                'KeySigningKeyInParentDSRecord'
+            ):
+                raise
+            raise Route53ProviderException(
+                f'{self.id}: Route53 still sees the DS record for '
+                f'{zone.decoded_name} at its parent, remove it there, wait '
+                f'for its TTL to expire, and sync again'
+            ) from e
+        names = [
+            k.get('Name')
+            for k in self._dnssec_get(zone_id).get('KeySigningKeys', [])
+        ]
+        self.log.info(
+            '_dnssec_stop_signing: disabled DNSSEC for %s, its '
+            'key-signing keys (%s) are kept so enabling it again reuses the '
+            'same key and DS, deactivate or delete them in Route53 if '
+            'they are no longer wanted',
+            zone.decoded_name,
+            ', '.join(names),
+        )
 
     def _really_apply(self, batch, zone_id):
         # Ensure this batch is ordered (deletes before creates etc.)

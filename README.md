@@ -69,6 +69,13 @@ providers:
     #   - "ignore": Silently proceed
     # Only applies when vpc_id is specified.
     #vpc_multi_action: error
+    # ARN of the customer managed KMS key octoDNS uses when it has to create a
+    # key-signing key for DNSSEC, see the DNSSEC section below. Not needed if
+    # the zone already has an active key-signing key.
+    #dnssec_kms_key_arn: arn:aws:kms:us-east-1:123456789012:key/abcd1234-...
+    # The name of the key-signing key octoDNS creates or reactivates, 3-128
+    # letters, digits and underscores.
+    #dnssec_ksk_name: octodns
 ```
 
 Alternatively, you may leave out access_key_id, secret_access_key and session_token.  This will result in boto3 deciding authentication dynamically.
@@ -183,6 +190,61 @@ Route53Provider supports full root NS record management.
 #### Dynamic
 
 Route53Provider supports dynamic records, CNAME health checks don't support a Host header.
+
+#### DNSSEC
+
+> [!NOTE]
+> This is a prototype and needs a version of octoDNS core with DNSSEC support, which hasn't been released yet.
+
+Route53Provider can turn DNSSEC signing on and off for public hosted zones from the zone level `dnssec` config, and reports the zone's key-signing keys (KSKs), including their DS records. See octoDNS core's DNSSEC documentation for the zone config.
+
+```yaml
+providers:
+  route53:
+    class: octodns_route53.Route53Provider
+    dnssec_kms_key_arn: arn:aws:kms:us-east-1:123456789012:key/abcd1234-...
+    dnssec_ksk_name: octodns
+
+zones:
+  example.com.:
+    dnssec:
+      enabled: true
+    sources:
+      - config
+    targets:
+      - route53
+```
+
+Route53 signs with a customer managed KMS key, which octoDNS never creates. It must be an asymmetric `ECC_NIST_P256` key with `SIGN_VERIFY` usage in `us-east-1`, and its key policy must allow `dnssec-route53.amazonaws.com` to call `kms:DescribeKey`, `kms:GetPublicKey`, `kms:Sign` and `kms:CreateGrant` (with `kms:GrantIsForAWSResource` set to `true`). Keys use algorithm 13 (ECDSA P-256), the DS digest type is 2 (SHA-256).
+
+* When `dnssec.enabled` is `true` and the zone isn't signed, octoDNS makes sure the zone has an active KSK and then enables signing. If there's no active KSK, one named `dnssec_ksk_name` is activated if it exists, otherwise one with that name is created using `dnssec_kms_key_arn`. Without a `dnssec_kms_key_arn` and an existing active or named KSK planning fails.
+* When `dnssec.enabled` is `false` and the zone is signed, octoDNS disables signing. KSKs are left as they are, neither deactivated nor deleted, so enabling signing again reuses the same KSK and DS. Route53 refuses to disable signing while it sees the zone's DS record at the parent. Remove the DS there, wait for its TTL to expire and sync again. octoDNS can't ask a parent to drop a DS, so DS withdrawal isn't supported.
+* After enabling, the zone's DS records are logged for publishing at the parent.
+* Private hosted zones (`private: true` or `vpc_id`) can't be signed, `dnssec.enabled: true` is treated as unsupported for them.
+* The zone signing key is managed by Route53 and isn't reported.
+
+Route53's signing status is reported as the zone's state:
+
+| ServeSignature | signing | in progress |
+|---|---|---|
+| `SIGNING` | yes | no |
+| `NOT_SIGNING` | no | no |
+| `DELETING` | yes | yes |
+| `ACTION_NEEDED` | yes | no |
+| `INTERNAL_FAILURE` | unknown | no |
+| anything else | unknown | yes |
+
+Each KSK's state combines the zone's status with the KSK's own `Status`, KSKs without a DNSKEY yet are left out:
+
+| Zone ServeSignature | KSK Status | Key state |
+|---|---|---|
+| `NOT_SIGNING` | any | `unpublished` |
+| `DELETING` | any | `retired` |
+| `SIGNING` or `ACTION_NEEDED` | `ACTIVE` | `active` |
+| `SIGNING` or `ACTION_NEEDED` | `INACTIVE` | `unpublished` |
+| `SIGNING` or `ACTION_NEEDED` | `DELETING` | `retired` |
+| `SIGNING` or `ACTION_NEEDED` | `ACTION_NEEDED`, `INTERNAL_FAILURE` | unknown |
+| anything else | any | unknown |
 
 #### Provider Specific Types
 
