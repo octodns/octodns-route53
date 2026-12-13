@@ -772,8 +772,7 @@ class Route53Provider(_AuthMixin, BaseProvider):
         # zone already has an active key-signing key.
         dnssec_kms_key_arn:
         # Name of the key-signing key octoDNS creates or reactivates, 3-128
-        # letters, digits and underscores
-        # dnssec_ksk_name default octodns
+        # letters, digits and underscores (optional, default octodns)
         dnssec_ksk_name: octodns
     '''
 
@@ -903,8 +902,8 @@ class Route53Provider(_AuthMixin, BaseProvider):
         self.dnssec_kms_key_arn = dnssec_kms_key_arn
         self.dnssec_ksk_name = dnssec_ksk_name
         if self.private is True:
-            # Route53 can't sign private hosted zones, with this core's
-            # supports handling deals with a zone that has dnssec enabled
+            # Route53 can't sign private hosted zones, core's supports
+            # handling deals with a zone that has dnssec enabled
             self.SUPPORTS_DNSSEC = False
 
         self.log = logging.getLogger(f'Route53Provider[{id}]')
@@ -2488,17 +2487,12 @@ class Route53Provider(_AuthMixin, BaseProvider):
                 f'{zone.decoded_name} at its parent, remove it there, wait '
                 f'for its TTL to expire, and sync again'
             ) from e
-        names = [
-            k.get('Name')
-            for k in self._dnssec_get(zone_id).get('KeySigningKeys', [])
-        ]
         self.log.info(
-            '_dnssec_stop_signing: disabled DNSSEC for %s, its '
-            'key-signing keys (%s) are kept so enabling it again reuses the '
-            'same key and DS, deactivate or delete them in Route53 if '
-            'they are no longer wanted',
+            '_dnssec_stop_signing: disabled DNSSEC for %s, its key-signing '
+            'keys are kept so enabling it again reuses the same key and DS, '
+            'deactivate or delete them in Route53 if they are no longer '
+            'wanted',
             zone.decoded_name,
-            ', '.join(names),
         )
 
     def _really_apply(self, batch, zone_id):

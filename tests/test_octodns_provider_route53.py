@@ -6472,12 +6472,9 @@ class TestRoute53ProviderDnssec(TestCase):
             {'ChangeInfo': self._change_info()},
             {'HostedZoneId': 'z42'},
         )
-        self._get_dnssec(
-            stubber, 'DELETING', [self._ksk('one'), self._ksk('two')]
-        )
         with self.assertLogs('Route53Provider[test]', 'INFO') as logs:
             self._apply(provider, self._plan(self._zone(), ['stop_signing']))
-        self.assertTrue(any('one, two' in m for m in logs.output))
+        self.assertTrue(any('keys are kept' in m for m in logs.output))
         stubber.assert_no_pending_responses()
 
     def test_dnssec_stop_signing_parent_ds(self):
