@@ -1156,7 +1156,7 @@ class TestRoute53Provider(TestCase):
         plan.desired.name = 'unit.tests.'
         plan.desired.records = []
         plan.changes = []
-        plan.meta = None
+        plan.dnssec_meta = None
 
         # Mock methods to avoid API calls
         with patch.object(
@@ -1194,7 +1194,7 @@ class TestRoute53Provider(TestCase):
         plan.desired.name = 'unit.tests.'
         plan.desired.records = []
         plan.changes = []
-        plan.meta = None
+        plan.dnssec_meta = None
 
         # Mock methods to avoid API calls
         with patch.object(
@@ -1230,7 +1230,7 @@ class TestRoute53Provider(TestCase):
         plan.desired.name = 'unit.tests.'
         plan.desired.records = []
         plan.changes = []
-        plan.meta = None
+        plan.dnssec_meta = None
 
         # Mock methods to avoid API calls
         with patch.object(
@@ -5789,7 +5789,7 @@ class TestRoute53Provider(TestCase):
         plan = Mock()
         plan.desired = zone
         plan.changes = [Create(record)]
-        plan.meta = None
+        plan.dnssec_meta = None
 
         # Stub: list_cidr_collections (find existing)
         stubber.add_response(
@@ -5898,7 +5898,7 @@ class TestRoute53Provider(TestCase):
         # Desired zone has no subnet records
         plan.desired = Zone('unit.tests.', [])
         plan.changes = [Delete(geo_existing), Delete(existing)]
-        plan.meta = None
+        plan.dnssec_meta = None
 
         # Stub: list_cidr_collections (lookup existing collection)
         stubber.add_response(
@@ -6023,7 +6023,15 @@ class TestRoute53ProviderDnssec(TestCase):
         kwargs = {}
         if operations is not None:
             kwargs['meta'] = {'dnssec': {'operations': operations}}
-        return Plan(zone, zone, list(changes), True, **kwargs)
+            # Plan.dnssec_meta only reports operations for a desired zone
+            # that configures dnssec.enabled
+            if not getattr(zone, 'dnssec', None):
+                zone.dnssec = {'enabled': 'stop_signing' not in operations}
+        plan = Plan(zone, zone, list(changes), True, **kwargs)
+        if not hasattr(Plan, 'dnssec_meta'):
+            # TODO(dnssec): remove this once octodns core with DNSSEC support is released
+            plan.dnssec_meta = kwargs['meta'] if operations else None
+        return plan
 
     def _apply(self, provider, plan):
         with patch.object(provider, '_get_zone_id', return_value='z42'):
@@ -6614,12 +6622,34 @@ class TestRoute53ProviderDnssec(TestCase):
         zone = self._zone()
         # a plan without meta and no changes sends nothing
         self._apply(provider, self._plan(zone))
-        # nor does one with meta but no dnssec in it
-        plan = self._plan(zone)
-        plan.meta = {}
+        # nor a plan without dnssec_meta at all, as in released octoDNS
+        plan = Mock()
+        plan.desired = zone
+        plan.changes = []
+        del plan.dnssec_meta
         self._apply(provider, plan)
-        # nor a plan without a meta at all, as in released octoDNS
-        plan.meta = None
+        stubber.assert_no_pending_responses()
+
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_apply_ignores_meta_without_dnssec_config(self):
+        # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+        provider, stubber = self._provider()
+        zone = self._zone()
+        # operations in meta are ignored when the desired zone doesn't
+        # configure dnssec.enabled, Plan.dnssec_meta is None
+        plan = Plan(
+            zone,
+            zone,
+            [],
+            True,
+            meta={'dnssec': {'operations': ['stop_signing']}},
+        )
+        self.assertIsNone(plan.dnssec_meta)
+        self._apply(provider, plan)
+        # nor when there's meta without dnssec in it
+        zone.dnssec = {'enabled': True}
+        plan = Plan(zone, zone, [], True, meta={})
+        self.assertIsNone(plan.dnssec_meta)
         self._apply(provider, plan)
         stubber.assert_no_pending_responses()
 

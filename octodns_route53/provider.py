@@ -2499,10 +2499,12 @@ class Route53Provider(_AuthMixin, BaseProvider):
             )
             self._really_apply(batch, zone_id)
 
-        # Plan.meta only exists in octoDNS 1.11 and later
-        dnssec = (getattr(plan, 'meta', None) or {}).get('dnssec')
-        if dnssec:
-            for operation in dnssec['operations']:
+        # Plan.dnssec_meta is None unless the desired zone configures
+        # dnssec.enabled and core planned operations, it doesn't exist in
+        # octoDNS releases without DNSSEC support, which never plan any
+        dnssec_meta = getattr(plan, 'dnssec_meta', None)
+        if dnssec_meta:
+            for operation in dnssec_meta['dnssec']['operations']:
                 try:
                     fn = getattr(self, self._DNSSEC_OPERATIONS[operation])
                 except KeyError:
