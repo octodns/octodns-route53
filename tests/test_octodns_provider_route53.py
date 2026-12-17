@@ -1,13 +1,15 @@
 #
 #
 #
-from unittest import TestCase
+from unittest import TestCase, skipIf
 from unittest.mock import Mock, call, patch
 
 from botocore.exceptions import ClientError
 from botocore.stub import ANY, Stubber
 
 from octodns.provider import SupportsException
+from octodns.provider.base import BaseProvider
+from octodns.provider.plan import Plan
 from octodns.record import Create, Delete, Record, Update
 from octodns.zone import Zone
 
@@ -40,6 +42,10 @@ except ImportError:
 
     def _validate_alias(data):
         return _Route53AliasValue.validate(data, Route53AliasRecord._type)
+
+
+# Released octoDNS core doesn't have DNSSEC support yet
+octodns_supports_dnssec = hasattr(BaseProvider, '_dnssec_state')
 
 
 class SimpleProvider(object):
@@ -1150,6 +1156,7 @@ class TestRoute53Provider(TestCase):
         plan.desired.name = 'unit.tests.'
         plan.desired.records = []
         plan.changes = []
+        plan.dnssec_meta = None
 
         # Mock methods to avoid API calls
         with patch.object(
@@ -1187,6 +1194,7 @@ class TestRoute53Provider(TestCase):
         plan.desired.name = 'unit.tests.'
         plan.desired.records = []
         plan.changes = []
+        plan.dnssec_meta = None
 
         # Mock methods to avoid API calls
         with patch.object(
@@ -1222,6 +1230,7 @@ class TestRoute53Provider(TestCase):
         plan.desired.name = 'unit.tests.'
         plan.desired.records = []
         plan.changes = []
+        plan.dnssec_meta = None
 
         # Mock methods to avoid API calls
         with patch.object(
@@ -5780,6 +5789,7 @@ class TestRoute53Provider(TestCase):
         plan = Mock()
         plan.desired = zone
         plan.changes = [Create(record)]
+        plan.dnssec_meta = None
 
         # Stub: list_cidr_collections (find existing)
         stubber.add_response(
@@ -5888,6 +5898,7 @@ class TestRoute53Provider(TestCase):
         # Desired zone has no subnet records
         plan.desired = Zone('unit.tests.', [])
         plan.changes = [Delete(geo_existing), Delete(existing)]
+        plan.dnssec_meta = None
 
         # Stub: list_cidr_collections (lookup existing collection)
         stubber.add_response(
@@ -5958,6 +5969,974 @@ class TestRoute53Provider(TestCase):
         # delete before create
         self.assertEqual('DELETE', ret[0]['Action'])
         self.assertEqual('CREATE', ret[1]['Action'])
+
+
+class TestRoute53ProviderDnssec(TestCase):
+    # a DNSKEY and DS pair for unit.tests., computed independently from
+    # RFC 4034, the digest is upper case, as Route53 may return it
+    KSK_KEY = 'QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+fw=='
+    KSK_DIGEST = (
+        'C229401671848CAD33AC10B66B09740873EED819A6F9B5DD165395F0F66342CC'
+    )
+    DNSKEY = f'257 3 13 {KSK_KEY}'
+    DS = f'61465 13 2 {KSK_DIGEST}'
+    ARN = 'arn:aws:kms:us-east-1:123456789012:key/abcd'
+
+    def _provider(self, **kwargs):
+        provider = Route53Provider('test', 'abc', '123', **kwargs)
+        stubber = Stubber(provider._conn)
+        stubber.activate()
+        if not octodns_supports_dnssec:
+            # TODO(dnssec): remove this once octodns core with DNSSEC support is released
+            provider._dnssec_log_ds = Mock()
+        return provider, stubber
+
+    def _zone(self, enabled=None):
+        zone = Zone('unit.tests.', [])
+        if enabled is not None:
+            zone.dnssec = {'enabled': enabled}
+        return zone
+
+    def _ksk(self, name='octodns', status='ACTIVE', **kwargs):
+        ksk = {'Name': name, 'Status': status}
+        ksk.update(kwargs)
+        return ksk
+
+    def _get_dnssec(self, stubber, serve='SIGNING', ksks=(), message=None):
+        status = {'ServeSignature': serve}
+        if message is not None:
+            status['StatusMessage'] = message
+        stubber.add_response(
+            'get_dnssec',
+            {'Status': status, 'KeySigningKeys': list(ksks)},
+            {'HostedZoneId': 'z42'},
+        )
+
+    def _change_info(self):
+        return {
+            'Id': 'a12',
+            'Status': 'PENDING',
+            'SubmittedAt': '2017-01-29T01:02:03Z',
+        }
+
+    def _plan(self, zone, operations=None, changes=()):
+        kwargs = {}
+        if operations is not None:
+            kwargs['meta'] = {'dnssec': {'operations': operations}}
+            # Plan.dnssec_meta only reports operations for a desired zone
+            # that configures dnssec.enabled
+            if not getattr(zone, 'dnssec', None):
+                zone.dnssec = {'enabled': 'stop_signing' not in operations}
+        plan = Plan(zone, zone, list(changes), True, **kwargs)
+        if not hasattr(Plan, 'dnssec_meta'):
+            # TODO(dnssec): remove this once octodns core with DNSSEC support is released
+            plan.dnssec_meta = kwargs['meta'] if operations else None
+        return plan
+
+    def _apply(self, provider, plan):
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            with patch.object(provider, '_load_records', return_value={}):
+                provider._apply(plan)
+
+    def test_class_flags(self):
+        self.assertTrue(Route53Provider.SUPPORTS_DNSSEC)
+        self.assertFalse(
+            getattr(Route53Provider, 'SUPPORTS_DNSSEC_DS_WITHDRAWAL', False)
+        )
+
+    def test_config(self):
+        provider, _ = self._provider()
+        self.assertIsNone(provider.dnssec_kms_key_arn)
+        self.assertEqual('octodns', provider.dnssec_ksk_name)
+        self.assertTrue(provider.SUPPORTS_DNSSEC)
+
+        provider, _ = self._provider(
+            dnssec_kms_key_arn=self.ARN, dnssec_ksk_name='my_ksk_1'
+        )
+        self.assertEqual(self.ARN, provider.dnssec_kms_key_arn)
+        self.assertEqual('my_ksk_1', provider.dnssec_ksk_name)
+
+        for name in ('ab', 'a' * 129, 'has-dash', 'has space', '', None, 12):
+            with self.assertRaises(Route53ProviderException) as ctx:
+                self._provider(dnssec_ksk_name=name)
+            self.assertEqual(
+                'dnssec_ksk_name must be 3-128 letters, digits and '
+                'underscores',
+                str(ctx.exception),
+            )
+        # the bounds are fine
+        self._provider(dnssec_ksk_name='abc')
+        self._provider(dnssec_ksk_name='a' * 128)
+
+    def test_private_does_not_support_dnssec(self):
+        provider, _ = self._provider(private=True)
+        self.assertFalse(provider.SUPPORTS_DNSSEC)
+        provider, _ = self._provider(vpc_id='vpc-1', vpc_region='us-east-1')
+        self.assertFalse(provider.SUPPORTS_DNSSEC)
+        provider, _ = self._provider(private=False)
+        self.assertTrue(provider.SUPPORTS_DNSSEC)
+        self.assertTrue(Route53Provider.SUPPORTS_DNSSEC)
+
+    def test_dnssec_state_missing_zone(self):
+        provider, stubber = self._provider()
+        with patch.object(provider, '_get_zone_id', return_value=None):
+            self.assertEqual(
+                {'signing': False}, provider._dnssec_state(self._zone())
+            )
+        stubber.assert_no_pending_responses()
+
+    def test_dnssec_state(self):
+        provider, stubber = self._provider()
+        zone = self._zone()
+        for serve, expected in (
+            ('SIGNING', (True, False)),
+            ('NOT_SIGNING', (False, False)),
+            ('DELETING', (True, True)),
+            ('ACTION_NEEDED', (True, False)),
+            ('INTERNAL_FAILURE', (None, False)),
+        ):
+            self._get_dnssec(stubber, serve)
+            with patch.object(provider, '_get_zone_id', return_value='z42'):
+                state = provider._dnssec_state(zone)
+            self.assertEqual(
+                {
+                    'signing': expected[0],
+                    'in_progress': expected[1],
+                    'provider_state': serve,
+                },
+                state,
+            )
+
+        # status message is appended
+        self._get_dnssec(stubber, 'ACTION_NEEDED', message='fix the key')
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            state = provider._dnssec_state(zone)
+        self.assertEqual('ACTION_NEEDED: fix the key', state['provider_state'])
+
+        # an empty one isn't
+        self._get_dnssec(stubber, 'SIGNING', message='')
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            state = provider._dnssec_state(zone)
+        self.assertEqual('SIGNING', state['provider_state'])
+
+        # unknown statuses are in progress, with a warning
+        self._get_dnssec(stubber, 'SOMETHING_NEW')
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            with self.assertLogs('Route53Provider[test]', 'WARNING') as logs:
+                state = provider._dnssec_state(zone)
+        self.assertEqual(
+            {
+                'signing': None,
+                'in_progress': True,
+                'provider_state': 'SOMETHING_NEW',
+            },
+            state,
+        )
+        self.assertTrue(any('SOMETHING_NEW' in m for m in logs.output))
+        stubber.assert_no_pending_responses()
+
+    def test_dnssec_keys_missing_zone(self):
+        provider, stubber = self._provider()
+        with patch.object(provider, '_get_zone_id', return_value=None):
+            self.assertEqual([], provider._dnssec_keys(self._zone()))
+
+    def test_dnssec_keys(self):
+        provider, stubber = self._provider()
+        zone = self._zone()
+
+        def keys(serve, status):
+            self._get_dnssec(
+                stubber,
+                serve,
+                [
+                    self._ksk(
+                        status=status,
+                        DNSKEYRecord=self.DNSKEY,
+                        DSRecord=self.DS,
+                        KmsArn=self.ARN,
+                    )
+                ],
+            )
+            with patch.object(provider, '_get_zone_id', return_value='z42'):
+                return provider._dnssec_keys(zone)
+
+        entry = {'dnskey': self.DNSKEY, 'role': 'ksk', 'ds': [self.DS]}
+        for serve, status, state in (
+            ('DELETING', 'ACTIVE', 'retired'),
+            ('DELETING', 'INACTIVE', 'retired'),
+            ('DELETING', 'ACTION_NEEDED', 'retired'),
+            ('SIGNING', 'ACTIVE', 'active'),
+            ('SIGNING', 'INACTIVE', 'retired'),
+            ('SIGNING', 'DELETING', 'retired'),
+            ('SIGNING', 'SOMETHING_NEW', 'retired'),
+            ('SIGNING', 'ACTION_NEEDED', None),
+            ('SIGNING', 'INTERNAL_FAILURE', None),
+            ('ACTION_NEEDED', 'ACTIVE', 'active'),
+            ('ACTION_NEEDED', 'INACTIVE', 'retired'),
+            ('ACTION_NEEDED', 'DELETING', 'retired'),
+            ('ACTION_NEEDED', 'ACTION_NEEDED', None),
+            ('ACTION_NEEDED', 'INTERNAL_FAILURE', None),
+        ):
+            expected = dict(entry)
+            if state is not None:
+                expected['state'] = state
+            self.assertEqual([expected], keys(serve, status), (serve, status))
+
+        # no keys when nothing is signing, or we can't tell what's served
+        for serve in ('NOT_SIGNING', 'INTERNAL_FAILURE', 'SOMETHING_NEW'):
+            for status in ('ACTIVE', 'INACTIVE', 'DELETING'):
+                self.assertEqual([], keys(serve, status), (serve, status))
+
+        # no KmsArn or anything else leaks, and KSKs without a DNSKEY are
+        # skipped, one without a DS has none
+        self._get_dnssec(
+            stubber,
+            'SIGNING',
+            [
+                self._ksk('first'),
+                self._ksk('second', DNSKEYRecord=self.DNSKEY, KmsArn=self.ARN),
+            ],
+        )
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            self.assertEqual(
+                [{'dnskey': self.DNSKEY, 'role': 'ksk', 'state': 'active'}],
+                provider._dnssec_keys(zone),
+            )
+        stubber.assert_no_pending_responses()
+
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_dnssec_keys_core(self):
+        # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+        provider, stubber = self._provider()
+        self._get_dnssec(
+            stubber,
+            'SIGNING',
+            [
+                self._ksk(
+                    DNSKEYRecord=self.DNSKEY, DSRecord=self.DS, KmsArn=self.ARN
+                )
+            ],
+        )
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            keys = provider.dnssec_keys(self._zone())
+        self.assertEqual(1, len(keys))
+        self.assertEqual('ksk', keys[0]['role'])
+        self.assertEqual('active', keys[0]['state'])
+        self.assertEqual(61465, keys[0]['key_tag'])
+        self.assertEqual(13, keys[0]['algorithm'])
+        self.assertEqual(
+            [f'61465 13 2 {self.KSK_DIGEST.lower()}'],
+            [ds.to_rdata_text() for ds in keys[0]['ds']],
+        )
+
+    # TODO(dnssec): remove the create=True patch below once octodns core
+    # with DNSSEC support is released, the real super() can be used then
+    def _operations(self, provider, zone, ops, ksks=None, serve='NOT_SIGNING'):
+        # when ksks is None there's no state lookup, as for a missing zone
+        with patch.object(
+            BaseProvider, '_dnssec_operations', create=True, return_value=ops
+        ):
+            with patch.object(provider, '_get_zone_id', return_value='z42'):
+                if ksks is not None:
+                    self._get_dnssec(provider._stubber, serve, ksks)
+                    provider._dnssec_state(zone)
+                return provider._dnssec_operations(zone, {}, True)
+
+    def test_dnssec_operations(self):
+        provider, stubber = self._provider()
+        provider._stubber = stubber
+        zone = self._zone()
+
+        # an active key of any name, or the named one in anything but
+        # DELETING, is enough
+        for ksks in (
+            [self._ksk('other')],
+            [self._ksk('other', 'INACTIVE'), self._ksk('octodns', 'INACTIVE')],
+            [self._ksk(status='ACTION_NEEDED')],
+            [self._ksk(status='INTERNAL_FAILURE')],
+            [self._ksk(status='DELETING'), self._ksk('other')],
+        ):
+            self.assertEqual(
+                ['enable'], self._operations(provider, zone, ['enable'], ksks)
+            )
+
+        # the named key is being deleted
+        with self.assertRaises(Route53ProviderException) as ctx:
+            self._operations(
+                provider, zone, ['enable'], [self._ksk(status='DELETING')]
+            )
+        self.assertIn('octodns', str(ctx.exception))
+        self.assertIn('DELETING', str(ctx.exception))
+
+        # none usable, and nothing to create one with
+        for ksks in ([], [self._ksk('other', 'ACTION_NEEDED')]):
+            with self.assertRaises(Route53ProviderException) as ctx:
+                self._operations(provider, zone, ['enable'], ksks)
+            self.assertIn('dnssec_kms_key_arn', str(ctx.exception))
+
+        # no state lookup, a missing zone has no keys
+        with self.assertRaises(Route53ProviderException):
+            self._operations(provider, zone, ['enable'])
+
+        # nothing is checked when no enable is planned
+        for ops in ([], ['stop_signing']):
+            self.assertEqual(ops, self._operations(provider, zone, ops, []))
+        stubber.assert_no_pending_responses()
+        self.assertEqual({}, provider._dnssec_last_state)
+
+        # a KMS key means one can be created
+        provider, stubber = self._provider(dnssec_kms_key_arn=self.ARN)
+        provider._stubber = stubber
+        self.assertEqual(
+            ['enable'], self._operations(provider, zone, ['enable'], [])
+        )
+        self.assertEqual({}, provider._dnssec_last_state)
+
+    def test_dnssec_last_state(self):
+        provider, stubber = self._provider()
+        zone = self._zone()
+
+        def names():
+            return [
+                k['Name']
+                for k in provider._dnssec_last_state[zone.name][
+                    'KeySigningKeys'
+                ]
+            ]
+
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            self._get_dnssec(stubber, 'SIGNING', [self._ksk('one')])
+            provider._dnssec_state(zone)
+            self.assertEqual(['one'], names())
+            # overwritten by the next one
+            self._get_dnssec(stubber, 'SIGNING', [self._ksk('two')])
+            provider._dnssec_state(zone)
+            self.assertEqual(['two'], names())
+        # and cleared when there's no lookup
+        with patch.object(provider, '_get_zone_id', return_value=None):
+            provider._dnssec_state(zone)
+        self.assertEqual({}, provider._dnssec_last_state)
+        stubber.assert_no_pending_responses()
+
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_plan_signed_zone_needs_no_ksk(self):
+        # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+        provider, stubber = self._provider()
+        with (
+            patch.object(provider, '_get_zone_id', return_value='z42'),
+            patch.object(provider, '_load_records', return_value={}),
+        ):
+            # signed, with only another KSK that needs attention, nothing to
+            # enable and one lookup only
+            self._get_dnssec(
+                stubber, 'ACTION_NEEDED', [self._ksk('other', 'ACTION_NEEDED')]
+            )
+            self.assertIsNone(provider.plan(self._zone(enabled=True)))
+            stubber.assert_no_pending_responses()
+
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_plan_enable_needs_ksk(self):
+        # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+        provider, stubber = self._provider()
+        with (
+            patch.object(provider, '_get_zone_id', return_value='z42'),
+            patch.object(provider, '_load_records', return_value={}),
+        ):
+            self._get_dnssec(stubber, 'NOT_SIGNING')
+            with self.assertRaises(Route53ProviderException) as ctx:
+                provider.plan(self._zone(enabled=True))
+            self.assertIn('dnssec_kms_key_arn', str(ctx.exception))
+            stubber.assert_no_pending_responses()
+
+            # a usable one is fine, still one lookup per plan
+            self._get_dnssec(stubber, 'NOT_SIGNING', [self._ksk('other')])
+            plan = provider.plan(self._zone(enabled=True))
+            self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
+            stubber.assert_no_pending_responses()
+
+    def _private_provider(self, **kwargs):
+        provider, stubber = self._provider(**kwargs)
+        provider._r53_zones = {'unit.tests.': 'z42', 'public.tests.': 'z43'}
+        provider._private_zone_names = {'unit.tests.'}
+        return provider, stubber
+
+    def test_private_zone_names_recorded(self):
+        zones = {
+            'HostedZones': [
+                {
+                    'Id': 'z40',
+                    'Name': 'unit.tests.',
+                    'CallerReference': 'abc',
+                    'Config': {'PrivateZone': True},
+                },
+                {
+                    'Id': 'z41',
+                    'Name': 'public.tests.',
+                    'CallerReference': 'abc',
+                    'Config': {'PrivateZone': False},
+                },
+                {'Id': 'z42', 'Name': 'bare.tests.', 'CallerReference': 'abc'},
+            ],
+            'Marker': 'm',
+            'IsTruncated': False,
+            'MaxItems': '100',
+        }
+        provider, stubber = self._provider()
+        stubber.add_response('list_hosted_zones', zones)
+        provider.update_r53_zones('unit.tests.')
+        self.assertEqual({'unit.tests.'}, provider._private_zone_names)
+
+        # by name
+        provider, stubber = self._provider(get_zones_by_name=True)
+        stubber.add_response(
+            'list_hosted_zones_by_name',
+            {
+                'HostedZones': zones['HostedZones'][:1],
+                'DNSName': 'unit.tests.',
+                'IsTruncated': False,
+                'MaxItems': '100',
+            },
+            {'DNSName': 'unit.tests.', 'MaxItems': '100'},
+        )
+        self.assertEqual('z40', provider._get_zone_id('unit.tests.'))
+        self.assertEqual({'unit.tests.'}, provider._private_zone_names)
+
+        stubber.add_response(
+            'list_hosted_zones_by_name',
+            {
+                'HostedZones': zones['HostedZones'][1:2],
+                'DNSName': 'public.tests.',
+                'IsTruncated': False,
+                'MaxItems': '100',
+            },
+            {'DNSName': 'public.tests.', 'MaxItems': '100'},
+        )
+        self.assertEqual('z41', provider._get_zone_id('public.tests.'))
+        self.assertEqual({'unit.tests.'}, provider._private_zone_names)
+
+        # a VPC's zones are all private
+        provider, stubber = self._provider(
+            vpc_id='vpc-1', vpc_region='us-east-1'
+        )
+        stubber.add_response(
+            'list_hosted_zones_by_vpc',
+            {
+                'HostedZoneSummaries': [
+                    {
+                        'HostedZoneId': 'z41',
+                        'Name': 'vpc.tests.',
+                        'Owner': {'OwningAccount': '123456789012'},
+                    }
+                ],
+                'MaxItems': '100',
+            },
+            {'VPCId': 'vpc-1', 'VPCRegion': 'us-east-1'},
+        )
+        provider.update_r53_zones('vpc.tests.')
+        self.assertEqual({'vpc.tests.'}, provider._private_zone_names)
+
+    def test_private_zone_unsupported(self):
+        provider, stubber = self._private_provider()
+        zone = self._zone(enabled=True)
+        with self.assertRaises(SupportsException) as ctx:
+            provider._process_desired_zone(zone)
+        self.assertIn(
+            'DNSSEC not supported for private zone unit.tests.',
+            str(ctx.exception),
+        )
+
+        provider, stubber = self._private_provider(strict_supports=False)
+        with self.assertLogs('Route53Provider[test]', 'WARNING') as logs:
+            provider._process_desired_zone(zone)
+        self.assertTrue(any('ignoring dnssec config' in m for m in logs.output))
+        self.assertEqual({}, zone.dnssec)
+
+        # a public one is left alone, and so is a disabled one
+        for name, enabled in (('public.tests.', True), ('unit.tests.', False)):
+            other = Zone(name, [])
+            other.dnssec = {'enabled': enabled}
+            provider._process_desired_zone(other)
+            self.assertEqual({'enabled': enabled}, other.dnssec)
+
+        # no GetDNSSEC for a private zone
+        self.assertEqual({'signing': False}, provider._dnssec_state(zone))
+        self.assertEqual([], provider._dnssec_keys(zone))
+        stubber.assert_no_pending_responses()
+
+    def test_dnssec_state_warnings(self):
+        provider, stubber = self._provider()
+        zone = self._zone()
+        self._get_dnssec(
+            stubber,
+            'ACTION_NEEDED',
+            [
+                self._ksk('bad', 'ACTION_NEEDED', StatusMessage='kms denied'),
+                self._ksk('worse', 'INTERNAL_FAILURE'),
+                self._ksk('fine'),
+            ],
+            message='check the key',
+        )
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            with self.assertLogs('Route53Provider[test]', 'WARNING') as logs:
+                provider._dnssec_state(zone)
+        out = '\n'.join(logs.output)
+        self.assertIn('ACTION_NEEDED: check the key', out)
+        self.assertIn('KMS key', out)
+        self.assertIn('bad status is ACTION_NEEDED: kms denied', out)
+        self.assertIn('worse status is INTERNAL_FAILURE', out)
+        self.assertNotIn('fine', out)
+        self.assertEqual(3, len(logs.output))
+
+        # INTERNAL_FAILURE without a message
+        self._get_dnssec(stubber, 'INTERNAL_FAILURE')
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            with self.assertLogs('Route53Provider[test]', 'WARNING') as logs:
+                provider._dnssec_state(zone)
+        self.assertEqual(1, len(logs.output))
+        self.assertIn('INTERNAL_FAILURE,', logs.output[0])
+
+        # healthy is quiet
+        self._get_dnssec(stubber, 'SIGNING', [self._ksk()])
+        with patch.object(provider, '_get_zone_id', return_value='z42'):
+            with self.assertNoLogs('Route53Provider[test]', 'WARNING'):
+                provider._dnssec_state(zone)
+
+    def test_dnssec_enable_deleting_named_ksk(self):
+        provider, stubber = self._provider(dnssec_kms_key_arn=self.ARN)
+        self._get_dnssec(stubber, 'NOT_SIGNING', [self._ksk(status='DELETING')])
+        with self.assertRaises(Route53ProviderException) as ctx:
+            self._apply(provider, self._plan(self._zone(), ['enable']))
+        self.assertIn('DELETING', str(ctx.exception))
+        stubber.assert_no_pending_responses()
+
+    def test_dnssec_enable_activates_action_needed_ksk(self):
+        provider, stubber = self._provider()
+        provider._dnssec_log_ds = Mock()
+        self._get_dnssec(
+            stubber, 'NOT_SIGNING', [self._ksk(status='ACTION_NEEDED')]
+        )
+        stubber.add_response(
+            'activate_key_signing_key',
+            {'ChangeInfo': self._change_info()},
+            {'HostedZoneId': 'z42', 'Name': 'octodns'},
+        )
+        stubber.add_response(
+            'enable_hosted_zone_dnssec',
+            {'ChangeInfo': self._change_info()},
+            {'HostedZoneId': 'z42'},
+        )
+        self._apply(provider, self._plan(self._zone(), ['enable']))
+        stubber.assert_no_pending_responses()
+
+    def test_process_desired_zone_no_dnssec(self):
+        # nothing is looked up unless dnssec is enabled
+        provider, stubber = self._provider()
+        with patch.object(provider, '_get_zone_id') as get_zone_id:
+            provider._process_desired_zone(Zone('unit.tests.', []))
+            provider._process_desired_zone(self._zone())
+            provider._process_desired_zone(self._zone(enabled=False))
+            zone = self._zone()
+            zone.dnssec = {}
+            provider._process_desired_zone(zone)
+            get_zone_id.assert_not_called()
+
+            # enabled, a public zone
+            provider._process_desired_zone(self._zone(enabled=True))
+            get_zone_id.assert_called_once_with('unit.tests.')
+
+        # unsupported, e.g. private, is left to core
+        provider, stubber = self._provider(private=True)
+        with patch.object(provider, '_get_zone_id') as get_zone_id:
+            # TODO(dnssec): remove the branch once octodns core with DNSSEC support is released
+            if octodns_supports_dnssec:
+                with self.assertRaises(SupportsException):
+                    provider._process_desired_zone(self._zone(enabled=True))
+            else:
+                provider._process_desired_zone(self._zone(enabled=True))
+            get_zone_id.assert_not_called()
+
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_plan_meta(self):
+        # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+        provider, stubber = self._provider(dnssec_kms_key_arn=self.ARN)
+        with (
+            patch.object(provider, '_get_zone_id', return_value='z42'),
+            patch.object(provider, '_load_records', return_value={}),
+        ):
+            # not configured, nothing planned
+            self.assertIsNone(provider._plan_meta(None, self._zone(), []))
+
+            self._get_dnssec(stubber, 'NOT_SIGNING')
+            meta = provider._plan_meta(None, self._zone(enabled=True), [])
+            self.assertEqual(['enable'], meta['dnssec']['operations'])
+            self.assertFalse(meta['dnssec']['state']['signing'])
+
+            self._get_dnssec(stubber, 'SIGNING')
+            self.assertIsNone(
+                provider._plan_meta(None, self._zone(enabled=True), [])
+            )
+
+            self._get_dnssec(stubber, 'SIGNING')
+            meta = provider._plan_meta(None, self._zone(enabled=False), [])
+            self.assertEqual(['stop_signing'], meta['dnssec']['operations'])
+        stubber.assert_no_pending_responses()
+
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_plan_end_to_end(self):
+        # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+        provider, stubber = self._provider(dnssec_kms_key_arn=self.ARN)
+        zone = self._zone(enabled=True)
+        with (
+            patch.object(provider, '_get_zone_id', return_value='z42'),
+            patch.object(provider, '_load_records', return_value={}),
+        ):
+            self._get_dnssec(stubber, 'NOT_SIGNING')
+            plan = provider.plan(zone)
+            self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
+            self.assertEqual([], plan.changes)
+
+            zone = self._zone(enabled=False)
+            self._get_dnssec(stubber, 'SIGNING')
+            plan = provider.plan(zone)
+            self.assertEqual(
+                ['stop_signing'], plan.meta['dnssec']['operations']
+            )
+            # core plans DnssecOperation members, they dispatch like the
+            # plain strings
+            from octodns.provider.base import DnssecOperation
+
+            self.assertIs(
+                DnssecOperation.STOP_SIGNING,
+                plan.meta['dnssec']['operations'][0],
+            )
+            stubber.add_response(
+                'disable_hosted_zone_dnssec',
+                {'ChangeInfo': self._change_info()},
+                {'HostedZoneId': 'z42'},
+            )
+            provider._apply(plan)
+        stubber.assert_no_pending_responses()
+
+    def test_apply_no_meta(self):
+        provider, stubber = self._provider()
+        zone = self._zone()
+        # a plan without meta and no changes sends nothing
+        self._apply(provider, self._plan(zone))
+        # nor a plan without dnssec_meta at all, as in released octoDNS
+        plan = Mock()
+        plan.desired = zone
+        plan.changes = []
+        del plan.dnssec_meta
+        self._apply(provider, plan)
+        stubber.assert_no_pending_responses()
+
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_apply_ignores_meta_without_dnssec_config(self):
+        # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+        provider, stubber = self._provider()
+        zone = self._zone()
+        # operations in meta are ignored when the desired zone doesn't
+        # configure dnssec.enabled, Plan.dnssec_meta is None
+        plan = Plan(
+            zone,
+            zone,
+            [],
+            True,
+            meta={'dnssec': {'operations': ['stop_signing']}},
+        )
+        self.assertIsNone(plan.dnssec_meta)
+        self._apply(provider, plan)
+        # nor when there's meta without dnssec in it
+        zone.dnssec = {'enabled': True}
+        plan = Plan(zone, zone, [], True, meta={})
+        self.assertIsNone(plan.dnssec_meta)
+        self._apply(provider, plan)
+        stubber.assert_no_pending_responses()
+
+    def test_apply_meta_only_sends_no_batch(self):
+        provider, stubber = self._provider()
+        with patch.object(provider, '_really_apply') as really_apply:
+            self._apply(provider, self._plan(self._zone(), []))
+            really_apply.assert_not_called()
+
+    def test_apply_records_then_dnssec(self):
+        provider, stubber = self._provider()
+        zone = self._zone()
+        record = Record.new(
+            zone, 'a', {'type': 'A', 'ttl': 30, 'value': '1.2.3.4'}
+        )
+        plan = self._plan(zone, ['stop_signing'], [Create(record)])
+        order = Mock()
+        with (
+            patch.object(provider, '_really_apply', order.really_apply),
+            patch.object(
+                provider,
+                '_mod_Create',
+                return_value=[
+                    {
+                        'Action': 'UPSERT',
+                        'ResourceRecordSet': {
+                            'Name': 'a.unit.tests.',
+                            'Type': 'A',
+                        },
+                    }
+                ],
+            ),
+            patch.object(provider, '_dnssec_stop_signing', order.stop_signing),
+        ):
+            self._apply(provider, plan)
+        self.assertEqual(
+            ['really_apply', 'stop_signing'], [c[0] for c in order.mock_calls]
+        )
+        order.stop_signing.assert_called_once_with(zone, 'z42')
+
+    def test_apply_unknown_operation(self):
+        provider, stubber = self._provider()
+        plan = self._plan(self._zone(), ['withdraw_ds'])
+        with self.assertRaises(Route53ProviderException) as ctx:
+            self._apply(provider, plan)
+        self.assertEqual(
+            'unit.tests.: unsupported DNSSEC operation withdraw_ds',
+            str(ctx.exception),
+        )
+
+    def test_dnssec_enable_active_ksk(self):
+        provider, stubber = self._provider()
+        provider._dnssec_log_ds = Mock()
+        zone = self._zone()
+        self._get_dnssec(stubber, 'NOT_SIGNING', [self._ksk('other')])
+        stubber.add_response(
+            'enable_hosted_zone_dnssec',
+            {'ChangeInfo': self._change_info()},
+            {'HostedZoneId': 'z42'},
+        )
+        self._apply(provider, self._plan(zone, ['enable']))
+        stubber.assert_no_pending_responses()
+        provider._dnssec_log_ds.assert_called_once_with(zone)
+
+    def test_dnssec_enable_activates_named_ksk(self):
+        provider, stubber = self._provider()
+        self._get_dnssec(
+            stubber,
+            'NOT_SIGNING',
+            [self._ksk('other', 'INACTIVE'), self._ksk('octodns', 'INACTIVE')],
+        )
+        stubber.add_response(
+            'activate_key_signing_key',
+            {'ChangeInfo': self._change_info()},
+            {'HostedZoneId': 'z42', 'Name': 'octodns'},
+        )
+        stubber.add_response(
+            'enable_hosted_zone_dnssec',
+            {'ChangeInfo': self._change_info()},
+            {'HostedZoneId': 'z42'},
+        )
+        self._apply(provider, self._plan(self._zone(), ['enable']))
+        stubber.assert_no_pending_responses()
+
+    def test_dnssec_enable_creates_ksk(self):
+        provider, stubber = self._provider(
+            dnssec_kms_key_arn=self.ARN, dnssec_ksk_name='my_ksk'
+        )
+        self._get_dnssec(stubber, 'NOT_SIGNING', [self._ksk('xyz', 'INACTIVE')])
+        stubber.add_response(
+            'create_key_signing_key',
+            {
+                'ChangeInfo': self._change_info(),
+                'KeySigningKey': {'Name': 'my_ksk'},
+                'Location': 'https://route53.amazonaws.com/x',
+            },
+            {
+                'CallerReference': ANY,
+                'HostedZoneId': 'z42',
+                'KeyManagementServiceArn': self.ARN,
+                'Name': 'my_ksk',
+                'Status': 'ACTIVE',
+            },
+        )
+        stubber.add_response(
+            'enable_hosted_zone_dnssec',
+            {'ChangeInfo': self._change_info()},
+            {'HostedZoneId': 'z42'},
+        )
+        self._apply(provider, self._plan(self._zone(), ['enable']))
+        stubber.assert_no_pending_responses()
+
+    def test_dnssec_enable_no_ksk_no_arn(self):
+        provider, stubber = self._provider()
+        self._get_dnssec(stubber, 'NOT_SIGNING')
+        with self.assertRaises(Route53ProviderException) as ctx:
+            self._apply(provider, self._plan(self._zone(), ['enable']))
+        self.assertIn('dnssec_kms_key_arn', str(ctx.exception))
+        stubber.assert_no_pending_responses()
+
+    def test_dnssec_stop_signing(self):
+        provider, stubber = self._provider()
+        stubber.add_response(
+            'disable_hosted_zone_dnssec',
+            {'ChangeInfo': self._change_info()},
+            {'HostedZoneId': 'z42'},
+        )
+        with self.assertLogs('Route53Provider[test]', 'INFO') as logs:
+            self._apply(provider, self._plan(self._zone(), ['stop_signing']))
+        self.assertTrue(any('keys are kept' in m for m in logs.output))
+        stubber.assert_no_pending_responses()
+
+    def test_dnssec_stop_signing_parent_ds(self):
+        provider, stubber = self._provider()
+        stubber.add_client_error(
+            'disable_hosted_zone_dnssec',
+            service_error_code='KeySigningKeyInParentDSRecord',
+            service_message='parent has DS',
+            http_status_code=400,
+        )
+        with self.assertRaises(Route53ProviderException) as ctx:
+            self._apply(provider, self._plan(self._zone(), ['stop_signing']))
+        self.assertIn('at its parent', str(ctx.exception))
+        self.assertIsInstance(ctx.exception.__cause__, ClientError)
+
+    def test_dnssec_stop_signing_other_error(self):
+        provider, stubber = self._provider()
+        stubber.add_client_error(
+            'disable_hosted_zone_dnssec',
+            service_error_code='AccessDenied',
+            service_message='nope',
+            http_status_code=403,
+        )
+        with self.assertRaises(ClientError) as ctx:
+            self._apply(provider, self._plan(self._zone(), ['stop_signing']))
+        self.assertEqual(
+            'AccessDenied', ctx.exception.response['Error']['Code']
+        )
+
+    def _enable_stubs(self, stubber):
+        self._get_dnssec(stubber, 'NOT_SIGNING', [self._ksk()])
+        stubber.add_response(
+            'enable_hosted_zone_dnssec',
+            {'ChangeInfo': self._change_info()},
+            {'HostedZoneId': 'z42'},
+        )
+
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_dnssec_enable_logs_ds(self):
+        # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+        provider, stubber = self._provider()
+        self._enable_stubs(stubber)
+        # core's DS logging looks the state up, then the keys
+        self._get_dnssec(stubber, 'SIGNING', [self._ksk()])
+        self._get_dnssec(
+            stubber,
+            'SIGNING',
+            [self._ksk(DNSKEYRecord=self.DNSKEY, DSRecord=self.DS)],
+        )
+        with self.assertLogs('Route53Provider[test]', 'INFO') as logs:
+            self._apply(provider, self._plan(self._zone(), ['enable']))
+        self.assertTrue(
+            any(self.KSK_DIGEST.lower() in m.lower() for m in logs.output)
+        )
+        stubber.assert_no_pending_responses()
+
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_dnssec_enable_ds_not_ready(self):
+        # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+        provider, stubber = self._provider()
+        self._enable_stubs(stubber)
+        # still NOT_SIGNING right after enabling
+        self._get_dnssec(stubber, 'NOT_SIGNING', [self._ksk()])
+        with self.assertLogs('Route53Provider[test]', 'INFO') as logs:
+            self._apply(provider, self._plan(self._zone(), ['enable']))
+        self.assertTrue(any('not ready' in m for m in logs.output))
+        self.assertFalse(
+            any(self.KSK_DIGEST.lower() in m.lower() for m in logs.output)
+        )
+        stubber.assert_no_pending_responses()
+
+    def test_dnssec_enable_ksk_not_ready(self):
+        for ksks, expect_create in (
+            ([self._ksk(status='INACTIVE')], False),
+            ([], True),
+        ):
+            for code in (
+                'KeySigningKeyWithActiveStatusNotFound',
+                'ConcurrentModification',
+            ):
+                provider, stubber = self._provider(dnssec_kms_key_arn=self.ARN)
+                provider._dnssec_log_ds = Mock()
+                self._get_dnssec(stubber, 'NOT_SIGNING', ksks)
+                if expect_create:
+                    stubber.add_response(
+                        'create_key_signing_key',
+                        {
+                            'ChangeInfo': self._change_info(),
+                            'KeySigningKey': {'Name': 'octodns'},
+                            'Location': 'https://route53.amazonaws.com/x',
+                        },
+                        {
+                            'CallerReference': ANY,
+                            'HostedZoneId': 'z42',
+                            'KeyManagementServiceArn': self.ARN,
+                            'Name': 'octodns',
+                            'Status': 'ACTIVE',
+                        },
+                    )
+                else:
+                    stubber.add_response(
+                        'activate_key_signing_key',
+                        {'ChangeInfo': self._change_info()},
+                        {'HostedZoneId': 'z42', 'Name': 'octodns'},
+                    )
+                stubber.add_client_error(
+                    'enable_hosted_zone_dnssec',
+                    service_error_code=code,
+                    service_message='not yet',
+                    http_status_code=400,
+                )
+                with self.assertLogs(
+                    'Route53Provider[test]', 'WARNING'
+                ) as logs:
+                    self._apply(provider, self._plan(self._zone(), ['enable']))
+                self.assertTrue(any('not ready yet' in m for m in logs.output))
+                provider._dnssec_log_ds.assert_not_called()
+                stubber.assert_no_pending_responses()
+
+        # the next sync only enables, using the now active key
+        provider, stubber = self._provider()
+        provider._dnssec_log_ds = Mock()
+        self._get_dnssec(stubber, 'NOT_SIGNING', [self._ksk()])
+        stubber.add_response(
+            'enable_hosted_zone_dnssec',
+            {'ChangeInfo': self._change_info()},
+            {'HostedZoneId': 'z42'},
+        )
+        self._apply(provider, self._plan(self._zone(), ['enable']))
+        provider._dnssec_log_ds.assert_called_once()
+        stubber.assert_no_pending_responses()
+
+    def test_dnssec_enable_errors_raised(self):
+        # other errors, and those two for a key we didn't just make active
+        for ksks, code in (
+            ([self._ksk()], 'KeySigningKeyWithActiveStatusNotFound'),
+            ([self._ksk()], 'ConcurrentModification'),
+            ([self._ksk()], 'AccessDenied'),
+            ([self._ksk(status='INACTIVE')], 'AccessDenied'),
+        ):
+            provider, stubber = self._provider()
+            self._get_dnssec(stubber, 'NOT_SIGNING', ksks)
+            if ksks[0]['Status'] == 'INACTIVE':
+                stubber.add_response(
+                    'activate_key_signing_key',
+                    {'ChangeInfo': self._change_info()},
+                    {'HostedZoneId': 'z42', 'Name': 'octodns'},
+                )
+            stubber.add_client_error(
+                'enable_hosted_zone_dnssec',
+                service_error_code=code,
+                service_message='nope',
+                http_status_code=400,
+            )
+            with self.assertRaises(ClientError) as ctx:
+                self._apply(provider, self._plan(self._zone(), ['enable']))
+            self.assertEqual(code, ctx.exception.response['Error']['Code'])
 
 
 class DummyProvider(object):
