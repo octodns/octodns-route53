@@ -117,11 +117,16 @@ class Route53AliasRecord(ValuesMixin, Record):
     # 'globalaccelerator.amazonaws.com' as service endpoint, the actual ALIAS
     # record has to point to `xyz.awsglobalaccelerator.com` in hosted zone ID
     # Z2BJ6XQ5FK7U4H
+    #
+    # VPC Lattice: https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/routing-to-vpc-lattice-service.html
+    # Both services (`xyz.vpc-lattice-svcs.<region>.on.aws`) and VPC resource
+    # endpoints (`xyz.vpc-lattice-rsc.<region>.on.aws`) live under `on.aws`
     SERVICE_FQDNS = (
         'amazonaws.com.',
         'cloudfront.net.',
         'elasticbeanstalk.com.',
         'awsglobalaccelerator.com.',
+        '.on.aws.',
     )
 
     @classmethod

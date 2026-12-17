@@ -6916,6 +6916,22 @@ class TestRoute53AliasRecord(TestCase):
             ),
         )
 
+        # valid service (vpc lattice service & resource endpoint)
+        for name in (
+            'foo-0123456789abcdef0.1234abc.vpc-lattice-svcs.us-east-1.on.aws.',
+            'vpce-0123456789abcdef0.rcfg-0123456789abcdef0.1234abc.vpc-lattice-rsc.us-east-1.on.aws.',
+        ):
+            self.assertEqual(
+                [],
+                _validate_alias(
+                    {'name': name, 'hosted-zone-id': 'good', 'type': 'A'}
+                ),
+            )
+            self.assertEqual(
+                ['service alias without hosted-zone-id'],
+                _validate_alias({'name': name, 'type': 'A'}),
+            )
+
         # valid service (elasticbeanstalk)
         self.assertEqual(
             [],
@@ -6981,3 +6997,35 @@ class TestRoute53AliasRecord(TestCase):
 
         # doesn't blow up
         r53a0.__repr__()
+
+    def test_vpc_lattice_round_trip(self):
+        name = 'vpce-0123456789abcdef0.rcfg-0123456789abcdef0.1234abc.vpc-lattice-rsc.us-east-1.on.aws.'
+        value = {
+            'evaluate-target-health': True,
+            'hosted-zone-id': 'Z42',
+            'name': name,
+            'type': 'A',
+        }
+        alias = Record.new(
+            zone,
+            'alias',
+            {'type': Route53AliasRecord._type, 'ttl': 42, 'value': value},
+        )
+
+        # target is used as-is, zone name isn't appended, and the service's
+        # hosted zone id is used rather than the record's zone's
+        r53a = list(_Route53Record.new(None, alias, 'z-ours', True))[0]
+        rrset = r53a.mod('CREATE', None)['ResourceRecordSet']
+        self.assertEqual(
+            {
+                'DNSName': name,
+                'EvaluateTargetHealth': True,
+                'HostedZoneId': 'Z42',
+            },
+            rrset['AliasTarget'],
+        )
+
+        # and it comes back from the API unchanged
+        provider = Route53Provider('test', 'abc', '123')
+        data = provider._data_for_route53_alias([rrset], zone.name)
+        self.assertEqual([value], data['values'])
