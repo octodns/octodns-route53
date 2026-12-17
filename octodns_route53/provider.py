@@ -804,8 +804,9 @@ class Route53Provider(_AuthMixin, BaseProvider):
     # health check config.
     HEALTH_CHECK_VERSION = '0001'
 
-    # Operation names from core's BaseProvider.DNSSEC_OP_*, spelled out so
-    # this module doesn't need a core release that defines them. withdraw_ds
+    # Values of core's DnssecOperation, spelled out so this module doesn't
+    # need a core release that defines it. Its members are str subclasses
+    # that hash and compare as these values, so they look up here. withdraw_ds
     # isn't something Route53 can do, SUPPORTS_DNSSEC_DS_WITHDRAWAL is False.
     _DNSSEC_OPERATIONS = {
         'enable': '_dnssec_enable',

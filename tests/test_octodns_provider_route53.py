@@ -6593,6 +6593,20 @@ class TestRoute53ProviderDnssec(TestCase):
             self.assertEqual(
                 ['stop_signing'], plan.meta['dnssec']['operations']
             )
+            # core plans DnssecOperation members, they dispatch like the
+            # plain strings
+            from octodns.provider.base import DnssecOperation
+
+            self.assertIs(
+                DnssecOperation.STOP_SIGNING,
+                plan.meta['dnssec']['operations'][0],
+            )
+            stubber.add_response(
+                'disable_hosted_zone_dnssec',
+                {'ChangeInfo': self._change_info()},
+                {'HostedZoneId': 'z42'},
+            )
+            provider._apply(plan)
         stubber.assert_no_pending_responses()
 
     def test_apply_no_meta(self):
