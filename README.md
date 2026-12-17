@@ -221,7 +221,7 @@ Route53 signs with a customer managed KMS key, which octoDNS never creates. It m
 * When `dnssec.enabled` is `false` and the zone is signed, octoDNS disables signing. KSKs are left as they are, neither deactivated nor deleted, so enabling signing again reuses the same KSK and DS. Route53 refuses to disable signing while it sees the zone's DS record at the parent. Remove the DS there, wait for its TTL to expire and sync again. octoDNS can't ask a parent to drop a DS, so DS withdrawal isn't supported.
 * After enabling, the zone's DS records are logged for publishing at the parent. Route53 may still report `NOT_SIGNING` right after enabling, then no DS is logged yet. Run `octodns-dnssec` later to get the DS to publish.
 * Private hosted zones can't be signed, `dnssec.enabled: true` is treated as unsupported for them, whether they're known to be private from `private: true` or `vpc_id`, or found to be private among the zones Route53 returns. They're reported as not signing and have no keys.
-* The zone signing key is managed by Route53 and isn't reported. `octodns-dnssec --verify` warns that the nameservers serve a key the provider doesn't report, that's the zone signing key and is expected.
+* The zone signing key is managed by Route53 and isn't reported. `octodns-dnssec --verify` accepts that, noting that the provider doesn't report its zone signing keys. A served KSK that isn't reported is still a warning.
 
 Route53's signing status is reported as the zone's state:
 
