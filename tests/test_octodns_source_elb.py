@@ -147,6 +147,59 @@ class TestElbSource(TestCase):
         for record in records.values():
             self.assertEqual('CNAME', record._type)
 
+    def test_many_lbs(self):
+        source, stubber = self._get_stubbed_source()
+
+        zone = Zone('unit.tests.', [])
+
+        arns = [f'arn{i}' for i in range(45)]
+        lbs = [
+            {
+                'DNSName': f'lb{i}.aws.com',
+                'LoadBalancerArn': arn,
+                'LoadBalancerName': f'lb{i}',
+            }
+            for i, arn in enumerate(arns)
+        ]
+
+        # load balancers come back in pages
+        stubber.add_response(
+            'describe_load_balancers',
+            {'LoadBalancers': lbs[:25], 'NextMarker': 'page-2'},
+            {},
+        )
+        stubber.add_response(
+            'describe_load_balancers',
+            {'LoadBalancers': lbs[25:]},
+            {'Marker': 'page-2'},
+        )
+
+        # tags can only be requested for 20 load balancers at a time
+        for i in range(0, 45, 20):
+            stubber.add_response(
+                'describe_tags',
+                {
+                    'TagDescriptions': [
+                        {
+                            'ResourceArn': arn,
+                            'Tags': [
+                                {'Key': 'octodns', 'Value': f'{arn}.unit.tests'}
+                            ],
+                        }
+                        for arn in arns[i : i + 20]
+                    ]
+                },
+                {'ResourceArns': arns[i : i + 20]},
+            )
+
+        source.populate(zone)
+        stubber.assert_no_pending_responses()
+
+        self.assertEqual(
+            {f'arn{i}': f'lb{i}.aws.com.' for i in range(45)},
+            {r.name: r.value for r in zone.records},
+        )
+
     def test_append(self):
         source, stubber = self._get_stubbed_source(append_to_names="local.")
 
