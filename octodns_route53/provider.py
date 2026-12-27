@@ -2503,7 +2503,7 @@ class Route53Provider(_AuthMixin, BaseProvider):
         # dnssec.enabled and core planned operations, it doesn't exist in
         # octoDNS releases without DNSSEC support, which never plan any
         dnssec_meta = getattr(plan, 'dnssec_meta', None)
-        if dnssec_meta:
+        if isinstance(dnssec_meta, dict):
             for operation in dnssec_meta['dnssec']['operations']:
                 try:
                     fn = getattr(self, self._DNSSEC_OPERATIONS[operation])
@@ -2572,8 +2572,6 @@ class Route53Provider(_AuthMixin, BaseProvider):
         self.log.info(
             '_dnssec_enable: enabled DNSSEC for %s', zone.decoded_name
         )
-        # core's, best effort
-        self._dnssec_log_ds(zone)
 
     def _dnssec_stop_signing(self, zone, zone_id):
         try:

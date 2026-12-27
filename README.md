@@ -219,9 +219,9 @@ Route53 signs with a customer managed KMS key, which octoDNS never creates. It m
 
 * When `dnssec.enabled` is `true` and the zone isn't signed, octoDNS makes sure the zone has an active KSK and then enables signing. If there's no active KSK, the one named `dnssec_ksk_name` is activated if it exists, in any status but `DELETING`, otherwise one with that name is created using `dnssec_kms_key_arn`. A named KSK that's `DELETING` with no active KSK is an error, wait for it to finish or use another name. When planning an enable, without a `dnssec_kms_key_arn` and a usable KSK, an active one or one named `dnssec_ksk_name` that isn't `DELETING`, planning fails. Zones that are already signed plan no enable, so they aren't affected. A KSK that was just created or activated may not be ready for signing yet. Then Route53 refuses to enable it, a warning is logged and signing stays off until the next sync, which enables it using that KSK.
 * When `dnssec.enabled` is `false` and the zone is signed, octoDNS disables signing. KSKs are left as they are, neither deactivated nor deleted, so enabling signing again reuses the same KSK and DS. Route53 refuses to disable signing while it sees the zone's DS record at the parent. Remove the DS there, wait for its TTL to expire and sync again. octoDNS can't ask a parent to drop a DS, so DS withdrawal isn't supported.
-* After enabling, the zone's DS records are logged for publishing at the parent. Route53 may still report `NOT_SIGNING` right after enabling, then no DS is logged yet. Run `octodns-dnssec` later to get the DS to publish.
+* After an enable is applied, octoDNS logs a pointer to `octodns-dnssec --output-format records` for the DS records to publish at the parent. Route53 may still report `NOT_SIGNING` right after enabling, then there are no keys to report yet, run it again later.
 * Private hosted zones can't be signed, `dnssec.enabled: true` is treated as unsupported for them, whether they're known to be private from `private: true` or `vpc_id`, or found to be private among the zones Route53 returns. They're reported as not signing and have no keys.
-* The zone signing key is managed by Route53 and isn't reported. `octodns-dnssec --verify` accepts that, noting that the provider doesn't report its zone signing keys. A served KSK that isn't reported is still a warning.
+* The zone signing key is managed by Route53 and isn't reported.
 
 Route53's signing status is reported as the zone's state:
 
@@ -243,7 +243,7 @@ Keys are only reported while the zone is `SIGNING`, `ACTION_NEEDED` or `DELETING
 | `SIGNING` or `ACTION_NEEDED` | `INACTIVE`, `DELETING` or any other | `retired` |
 | `SIGNING` or `ACTION_NEEDED` | `ACTION_NEEDED`, `INTERNAL_FAILURE` | none |
 
-`INACTIVE` is reported as `retired` because Route53 can't tell a pre-published key from a leftover one. A KSK that needs attention has no state, it's expected to stay in the DNSKEY set. `octodns-dnssec --verify` warns if the nameservers don't serve it.
+`INACTIVE` is reported as `retired` because Route53 can't tell a pre-published key from a leftover one. A KSK that needs attention has no state, it's expected to stay in the DNSKEY set.
 
 #### Provider Specific Types
 
