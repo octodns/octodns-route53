@@ -236,6 +236,37 @@ These permissions are only required if you use `vpc_id` to filter zones by VPC a
 - **Usage**: AWS uses this to verify the VPC exists before listing associated zones
 - **Context**: Required by AWS as a prerequisite for `ListHostedZonesByVPC`
 
+## DNSSEC Permissions (optional)
+
+These permissions are only required if a zone configures `dnssec`, see the DNSSEC section of the README.
+
+#### `route53:GetDNSSEC`
+- **Method**: `Route53Provider._dnssec_get()`
+- **Usage**: Reads a zone's DNSSEC signing status and key-signing keys
+- **Context**: Used when planning, when checking the zone has a usable key-signing key, and when applying
+
+#### `route53:EnableHostedZoneDNSSEC`
+- **Method**: `Route53Provider._dnssec_enable()`
+- **Usage**: Turns on DNSSEC signing for a zone
+- **Context**: Applied when a zone's `dnssec.enabled` is `true` and it isn't signed
+
+#### `route53:DisableHostedZoneDNSSEC`
+- **Method**: `Route53Provider._dnssec_stop_signing()`
+- **Usage**: Turns off DNSSEC signing for a zone
+- **Context**: Applied when a zone's `dnssec.enabled` is `false` and it is signed
+
+#### `route53:CreateKeySigningKey`
+- **Method**: `Route53Provider._dnssec_enable()`
+- **Usage**: Creates a key-signing key using the KMS key in `dnssec_kms_key_arn`
+- **Context**: Only when enabling signing for a zone with no active key-signing key and none named `dnssec_ksk_name`
+
+#### `route53:ActivateKeySigningKey`
+- **Method**: `Route53Provider._dnssec_enable()`
+- **Usage**: Activates the existing key-signing key named `dnssec_ksk_name`
+- **Context**: Only when enabling signing for a zone with no active key-signing key
+
+The KMS key's own policy must allow Route53's DNSSEC service, `dnssec-route53.amazonaws.com`, to call `kms:DescribeKey`, `kms:GetPublicKey`, `kms:Sign` and `kms:CreateGrant`. Creating a key-signing key may also need the calling principal to be allowed `kms:DescribeKey`, `kms:GetPublicKey`, `kms:Sign` and `kms:CreateGrant` on that key.
+
 ## Important Notes
 
 1. **Global resources**: Most Route53 actions require `"Resource": "*"` because Route53 is a global service.
@@ -253,3 +284,5 @@ These permissions are only required if you use `vpc_id` to filter zones by VPC a
 5. **Dry-run mode**: Even when `octodns-sync`, read permissions are required to load the current state.
 
 6. **Optional sources**: EC2 and ELBv2 permissions are only required if you explicitly configure `Ec2Source` or `ElbSource` in your octoDNS configuration.
+
+7. **DNSSEC**: The DNSSEC permissions are only required for zones that configure `dnssec`.
