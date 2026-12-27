@@ -195,6 +195,8 @@ class Ec2Source(_AuthMixin, BaseSource):
 class ElbSource(_AuthMixin, BaseSource):
     SUPPORTS_GEO = False
     SUPPORTS = ('ALIAS', 'CNAME')
+    # describe_tags accepts at most 20 resources per call
+    TAGS_BATCH_SIZE = 20
 
     def __init__(
         self,
@@ -245,19 +247,24 @@ class ElbSource(_AuthMixin, BaseSource):
     def lbs(self):
         if self._lbs is None:
             # build the list of load balancers
-            resp = self._conn.describe_load_balancers()
             lbs = {}
-            for lb in resp['LoadBalancers']:
-                arn = lb['LoadBalancerArn']
-                lbs[arn] = {
-                    'dns_name': f'{lb["DNSName"]}.',
-                    'fqdns': [lb['LoadBalancerName'] + self.append_to_names],
-                }
+            paginator = self._conn.get_paginator('describe_load_balancers')
+            for resp in paginator.paginate():
+                for lb in resp['LoadBalancers']:
+                    arn = lb['LoadBalancerArn']
+                    lbs[arn] = {
+                        'dns_name': f'{lb["DNSName"]}.',
+                        'fqdns': [
+                            lb['LoadBalancerName'] + self.append_to_names
+                        ],
+                    }
 
             # request tags and look through them for fqdns
             arns = list(lbs.keys())
-            if arns:
-                resp = self._conn.describe_tags(ResourceArns=arns)
+            for i in range(0, len(arns), self.TAGS_BATCH_SIZE):
+                resp = self._conn.describe_tags(
+                    ResourceArns=arns[i : i + self.TAGS_BATCH_SIZE]
+                )
                 for td in resp['TagDescriptions']:
                     arn = td['ResourceArn']
                     lb = lbs[arn]
