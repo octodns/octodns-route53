@@ -6,6 +6,7 @@ import hashlib
 import logging
 import re
 from collections import defaultdict
+from copy import copy
 from hashlib import sha256
 from ipaddress import AddressValueError, ip_address
 from uuid import uuid4
@@ -20,6 +21,12 @@ from octodns.record.geo import GeoCodes
 
 from .auth import _AuthMixin
 from .record import Route53AliasRecord
+
+# Record.managed_by and the record argument to supports_warn_or_except
+# both arrived after octoDNS 1.23.0. This flag and the helpers that use
+# it can be removed once octodns>1.23.0 is this provider's minimum
+# required version.
+_HAS_MANAGED_BY = hasattr(Record, 'managed_by')
 
 octal_re = re.compile(r'\\(\d\d\d)')
 
@@ -879,6 +886,15 @@ class Route53Provider(_AuthMixin, BaseProvider):
         self._multi_vpc_zones = None  # Cache: {zone_id: [vpc_ids]}
         self._cidr_collections = {}  # Cache: collection_id -> {loc: [cidrs]}
 
+    def _manages(self, record):
+        return record.managed_by(self.id) if _HAS_MANAGED_BY else True
+
+    def _supports_warn_or_except(self, msg, fallback, record):
+        if _HAS_MANAGED_BY:
+            self.supports_warn_or_except(msg, fallback, record=record)
+        else:
+            self.supports_warn_or_except(msg, fallback)
+
     def _get_zone_id_by_name(self, name):
         # attempt to get zone by name
         resp = self._conn.list_hosted_zones_by_name(
@@ -1442,18 +1458,18 @@ class Route53Provider(_AuthMixin, BaseProvider):
     def _process_desired_zone(self, desired):
         for record in desired.records:
             if getattr(record, 'dynamic', False):
+                manages = self._manages(record)
                 protocol = record.healthcheck_protocol
-                if protocol not in ('HTTP', 'HTTPS', 'TCP'):
+                if manages and protocol not in ('HTTP', 'HTTPS', 'TCP'):
                     msg = f'healthcheck protocol "{protocol}" not supported'
                     # no workable fallbacks so straight error
                     raise SupportsException(f'{self.id}: {msg}')
 
-                # Make a copy of the record in case we have to muck with it
                 dynamic = record.dynamic
 
                 has_geos = any(r.data.get('geos') for r in dynamic.rules)
                 has_subnets = any(r.data.get('subnets') for r in dynamic.rules)
-                if has_geos and has_subnets:
+                if manages and has_geos and has_subnets:
                     msg = (
                         f'mixed geo and subnet rules not supported '
                         f'for {record.fqdn}'
@@ -1473,7 +1489,7 @@ class Route53Provider(_AuthMixin, BaseProvider):
                         # We've removed all geos, we'll have to skip this rule
                         msg = f'NA-CA-* not supported for {record.fqdn}'
                         fallback = f'skipping rule {i}'
-                        self.supports_warn_or_except(msg, fallback)
+                        self._supports_warn_or_except(msg, fallback, record)
                         continue
                     elif geos != filtered_geos:
                         msg = f'NA-CA-* not supported for {record.fqdn}'
@@ -1483,14 +1499,18 @@ class Route53Provider(_AuthMixin, BaseProvider):
                             f'filtering rule {i} from ({before}) to '
                             f'({after})'
                         )
-                        self.supports_warn_or_except(msg, fallback)
-                        rule.data['geos'] = filtered_geos
+                        self._supports_warn_or_except(msg, fallback, record)
+                        # the rule belongs to the source record, which other
+                        # targets share, change a copy of it
+                        rule = copy(rule)
+                        rule.data = {**rule.data, 'geos': filtered_geos}
                     rules.append(rule)
 
                 if rules != dynamic.rules:
                     record = record.copy()
                     record.dynamic.rules = rules
-                    desired.add_record(record, replace=True)
+                    # lenient since the zone already accepted the record
+                    desired.add_record(record, replace=True, lenient=True)
 
         return super()._process_desired_zone(desired)
 
@@ -2131,6 +2151,8 @@ class Route53Provider(_AuthMixin, BaseProvider):
             if record in changed:
                 # already have a change for it, skipping
                 continue
+            if not self._manages(record):
+                continue
 
             if getattr(record, 'dynamic', False):
                 if self._extra_changes_dynamic_needs_update(zone_id, record):
@@ -2176,11 +2198,14 @@ class Route53Provider(_AuthMixin, BaseProvider):
                             vpc_ids_str,
                         )
 
-        # Ensure CIDR collection exists if any desired records use subnets
+        # Ensure CIDR collection exists if any desired records that we manage
+        # use subnets
         collection_id = None
         desired_locations = {}
         for record in desired.records:
             if not getattr(record, 'dynamic', False):
+                continue
+            if not self._manages(record):
                 continue
             for rule in record.dynamic.rules:
                 subnets = rule.data.get('subnets', [])
