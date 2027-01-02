@@ -1,11 +1,13 @@
 #
 #
 #
+from copy import deepcopy
 from unittest import TestCase
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from botocore.exceptions import ClientError
 from botocore.stub import ANY, Stubber
+from helpers import UNMANAGED, with_managed_by, without_managed_by
 
 from octodns.provider import SupportsException
 from octodns.record import Create, Delete, Record, Update
@@ -7029,3 +7031,231 @@ class TestRoute53AliasRecord(TestCase):
         provider = Route53Provider('test', 'abc', '123')
         data = provider._data_for_route53_alias([rrset], zone.name)
         self.assertEqual([value], data['values'])
+
+
+class TestRoute53ProviderUnmanaged(TestCase):
+    MANAGED = ({}, {'included': ['test']})
+
+    # rules before the catch-all, and what's left of them once the unsupported
+    # geos are removed
+    FILTERED = (
+        [{'geos': ['EU', 'NA-CA-BC'], 'pool': 'one'}],
+        [{'geos': ['EU'], 'pool': 'one'}],
+    )
+    DROPPED = ([{'geos': ['NA-CA-BC'], 'pool': 'one'}], [])
+
+    GEOS = [{'geos': ['EU'], 'pool': 'one'}]
+    SUBNETS = [{'subnets': ['10.0.0.0/8'], 'pool': 'one'}]
+
+    def _provider(self, live=None, **kwargs):
+        provider = Route53Provider('test', 'abc', '123', **kwargs)
+        provider._conn = MagicMock()
+        provider._conn.list_cidr_collections.return_value = {
+            'CidrCollections': []
+        }
+        provider._conn.create_cidr_collection.return_value = {
+            'Collection': {'Id': 'col'}
+        }
+        provider._conn.list_cidr_blocks.return_value = {'CidrBlocks': []}
+        provider._r53_zones = {'unit.tests.': 'z42'}
+        provider._r53_rrsets = {'z42': []}
+        provider._health_checks = {}
+        if live:
+            # use what we'd create for the record as what's live
+            (record,) = live.records
+            provider._r53_rrsets['z42'] = [
+                r.mod('CREATE', [])['ResourceRecordSet']
+                for r in provider._gen_records(record, 'z42')
+            ]
+        return provider
+
+    def _desired(self, rules, octodns, status='up'):
+        data = {
+            'ttl': 300,
+            'type': 'A',
+            'value': '2.2.2.2',
+            'dynamic': {
+                'pools': {
+                    'one': {'values': [{'value': '1.1.1.1', 'status': status}]},
+                    'two': {'values': [{'value': '2.2.2.2', 'status': status}]},
+                },
+                'rules': [*rules, {'pool': 'two'}],
+            },
+            'octodns': octodns,
+        }
+        zone = Zone('unit.tests.', [])
+        zone.add_record(Record.new(zone, 'www', data, lenient=True))
+        return zone
+
+    def _data(self, zone):
+        # data shares the rule dicts with the record, snapshot them
+        (record,) = zone.records
+        return deepcopy(record.data)
+
+    def _geo_warnings(self, log):
+        # core warns about other things too, the missing root NS for one
+        return [c for c in log.warning.call_args_list if 'NA-CA' in c.args[1]]
+
+    def _changes(self, plan):
+        return [(c.__class__, c.record.name) for c in plan.changes]
+
+    def _assert_processed(self, provider, case, octodns):
+        rules, expected_rules = case
+        desired = self._desired(rules, octodns)
+        before = self._data(desired)
+
+        result = provider._process_desired_zone(desired.copy())
+
+        self.assertEqual(before, self._data(desired))
+        self.assertEqual(
+            self._data(self._desired(expected_rules, octodns)),
+            self._data(result),
+        )
+
+    @with_managed_by()
+    def test_unsupported_geos_managed(self):
+        for case in (self.FILTERED, self.DROPPED):
+            for octodns in self.MANAGED:
+                with self.subTest(case=case, octodns=octodns):
+                    provider = self._provider(strict_supports=False)
+                    provider.log = Mock()
+                    self._assert_processed(provider, case, octodns)
+                    self.assertEqual(1, len(self._geo_warnings(provider.log)))
+                    with self.assertRaises(SupportsException):
+                        self._provider(strict_supports=True).plan(
+                            self._desired(case[0], octodns)
+                        )
+
+    @with_managed_by()
+    def test_unsupported_geos_unmanaged(self):
+        for case in (self.FILTERED, self.DROPPED):
+            for octodns in UNMANAGED:
+                with self.subTest(case=case, octodns=octodns):
+                    provider = self._provider(strict_supports=True)
+                    provider.log = Mock()
+                    self._assert_processed(provider, case, octodns)
+                    self.assertEqual([], self._geo_warnings(provider.log))
+
+    def test_unsupported_geos_sub_zone(self):
+        # a leniently loaded zone can have records at a sub-zone's name
+        for rules, expected in (self.FILTERED, self.DROPPED):
+            with self.subTest(rules=rules):
+                desired = Zone('unit.tests.', ['www'])
+                for record in self._desired(rules, {}).records:
+                    desired.add_record(record, lenient=True)
+                provider = self._provider(strict_supports=False)
+                result = provider._process_desired_zone(desired)
+                self.assertEqual(
+                    self._data(self._desired(expected, {})), self._data(result)
+                )
+
+    # rules and octodns config that raise whatever strict_supports is
+    UNSUPPORTED = (
+        (GEOS, {'healthcheck': {'protocol': 'ICMP'}}),
+        (SUBNETS + GEOS, {}),
+        # has both problems and goes on to have its geos filtered
+        (SUBNETS + FILTERED[0], {'healthcheck': {'protocol': 'ICMP'}}),
+    )
+
+    @with_managed_by()
+    def test_unsupported_managed(self):
+        for rules, config in self.UNSUPPORTED:
+            for octodns in self.MANAGED:
+                with self.subTest(rules=rules, octodns=octodns):
+                    desired = self._desired(rules, {**config, **octodns})
+                    with self.assertRaises(SupportsException):
+                        self._provider(strict_supports=False).plan(desired)
+
+    @with_managed_by()
+    def test_unsupported_unmanaged(self):
+        live = self._desired(self.GEOS, {})
+        for rules, config in self.UNSUPPORTED:
+            for octodns in UNMANAGED:
+                with self.subTest(rules=rules, octodns=octodns):
+                    desired = self._desired(rules, {**config, **octodns})
+                    # what's live isn't deleted, or otherwise changed
+                    provider = self._provider(live, strict_supports=True)
+                    self.assertIsNone(provider.plan(desired))
+
+    # The live values have a health check that doesn't exist. That's status up as
+    # far as populate is concerned, the same as desired, so there's nothing for
+    # core's diff to find, only _extra_changes sees it.
+    def _plan_extra(self, octodns):
+        live = self._desired(self.GEOS, {})
+        provider = self._provider(live)
+        for rrset in provider._r53_rrsets['z42']:
+            if '-value.' in rrset['Name']:
+                rrset['HealthCheckId'] = 'unknown'
+        return provider.plan(self._desired(self.GEOS, octodns))
+
+    @with_managed_by()
+    def test_extra_changes(self):
+        for octodns in self.MANAGED:
+            with self.subTest(octodns=octodns):
+                self.assertEqual(
+                    [(Update, 'www')], self._changes(self._plan_extra(octodns))
+                )
+        for octodns in UNMANAGED:
+            with self.subTest(octodns=octodns):
+                self.assertIsNone(self._plan_extra(octodns))
+
+    def _apply(self, octodns):
+        # www isn't live, the TXT is there so that there's always a change
+        desired = self._desired(self.SUBNETS, octodns)
+        desired.add_record(
+            Record.new(
+                desired, 'txt', {'type': 'TXT', 'ttl': 300, 'value': 'v'}
+            )
+        )
+        provider = self._provider()
+        provider.apply(provider.plan(desired))
+        provider._conn.change_resource_record_sets.assert_called_once()
+        return provider._conn
+
+    def _assert_locations(self, conn):
+        conn.create_cidr_collection.assert_called_once()
+        conn.change_cidr_collection.assert_called_once_with(
+            Id='col',
+            Changes=[
+                {
+                    'LocationName': Route53Provider._cidr_location_name(
+                        ['10.0.0.0/8']
+                    ),
+                    'Action': 'PUT',
+                    'CidrList': ['10.0.0.0/8'],
+                }
+            ],
+        )
+
+    @with_managed_by()
+    def test_apply_cidr_locations(self):
+        for octodns in self.MANAGED:
+            with self.subTest(octodns=octodns):
+                self._assert_locations(self._apply(octodns))
+        for octodns in UNMANAGED:
+            with self.subTest(octodns=octodns):
+                conn = self._apply(octodns)
+                conn.create_cidr_collection.assert_not_called()
+                conn.change_cidr_collection.assert_not_called()
+
+    @without_managed_by()
+    def test_old_core(self):
+        for octodns in UNMANAGED:
+            with self.subTest(octodns=octodns):
+                for case in (self.FILTERED, self.DROPPED):
+                    with self.assertRaises(SupportsException):
+                        self._provider(strict_supports=True).plan(
+                            self._desired(case[0], octodns)
+                        )
+                    self._assert_processed(
+                        self._provider(strict_supports=False), case, octodns
+                    )
+                for rules, config in self.UNSUPPORTED:
+                    with self.assertRaises(SupportsException):
+                        self._provider(strict_supports=False).plan(
+                            self._desired(rules, {**config, **octodns})
+                        )
+                self.assertEqual(
+                    [(Update, 'www')], self._changes(self._plan_extra(octodns))
+                )
+                self._assert_locations(self._apply(octodns))
